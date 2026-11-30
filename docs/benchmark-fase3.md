@@ -2,19 +2,27 @@
 
 Registro do teste comparativo descrito em
 `docs/decisions/0006-ia-trabalha-pelo-nas.md` §7. Este documento é
-preparado na etapa **3f-prep** — a bateria completa (quarenta e cinco
-rodadas: cinco tarefas × três cenários × três rodadas, §6/§9) ainda
-**não foi rodada**; o que existe até aqui é a metodologia fixada de
-antemão (este documento), as cinco tarefas (`bench/tarefas/`), os
-scripts (`bench/rodar.sh`, `bench/bateria-completa.sh`,
-`bench/verificar.py`, `bench/resumir`, `bench/avaliar-explicacoes.py`),
-um ensaio de validação com dois cenários (§5), a avaliação às cegas da
-tarefa 05 (§7) e a bateria reduzida, exploratória, com os três
-cenários atuais (§8). **Nota de layout**: a bateria reduzida vive num
-namespace de arquivos separado (`bench/resultados-reduzida/`, fora de
-`bench/resultados/`, nunca comitado) justamente pra "rodada 1" da
+preparado na etapa **3f-prep**. Uma bateria completa de 45 rodadas já
+rodou (§9) mas ficou como **histórico, fora da decisão**: uma checagem
+de validade (§11) mostrou que a configuração usada nela
+(`ENABLE_TOOL_SEARCH=false`, item 1c) cobrava, de quebra, ferramentas
+do próprio Claude Code sem relação com o nas — a 1c foi removida, e a
+bateria de verdade, pra decisão, é a do **§12**. O que existe hoje:
+metodologia fixada de antemão (este documento), as cinco tarefas
+(`bench/tarefas/`), os scripts (`bench/rodar.sh`,
+`bench/bateria-completa.sh`, `bench/verificar.py`, `bench/resumir`,
+`bench/avaliar-explicacoes.py`), um ensaio de validação com dois
+cenários (§5), a avaliação às cegas da tarefa 05 (§7), a bateria
+reduzida exploratória (§8), a bateria completa histórica (§9), a
+checagem de validade que motivou a remoção da 1c (§11), e a bateria
+completa de verdade (§12). **Nota de layout**: a bateria reduzida vive
+num namespace de arquivos separado (`bench/resultados-reduzida/`, fora
+de `bench/resultados/`, nunca comitado) justamente pra "rodada 1" da
 reduzida nunca colidir com a rodada 1 de verdade da bateria completa —
-as duas usam o mesmo rótulo de rodada, em pastas diferentes.
+as duas usam o mesmo rótulo de rodada, em pastas diferentes. A bateria
+completa histórica (§9) e a de verdade (§12) usam o **mesmo**
+`bench/resultados/`, uma depois da outra — os arquivos da histórica
+foram copiados pra fora antes de rodar a nova (ver nota no §12).
 
 ## 1. Ressalva da etapa 3c (ler antes dos números)
 
@@ -113,16 +121,17 @@ não perde o que já foi feito, só continua de onde parou).
   `write-file = true` (as cinco tarefas são edição de código; nenhuma
   chama shell nem rede a partir de uma ferramenta do nas), copiada
   pro `permissions.toml` de cada worktree antes da rodada.
-- **`ENABLE_TOOL_SEARCH=false` nos cenários B/C** (revisão pós-
-  benchmark, item 1c): sem isto, o modelo precisa descobrir o esquema
-  das ferramentas `mcp__nas__*` chamando `ToolSearch` antes de usá-las
-  — um custo de turnos extras só do lado que usa MCP, medido no
-  ensaio. Com a variável desativando a descoberta sob demanda, o
-  esquema é carregado de uma vez no início da sessão (documentado em
-  <https://code.claude.com/docs/en/mcp.md>, "Disabling Tool Search") —
-  só muda **quando** o esquema chega, nunca **quais** ferramentas
-  estão liberadas (`--allowedTools` continua decidindo isso). Não
-  aplicado no cenário A, que não tem nenhum servidor MCP configurado.
+- **`ENABLE_TOOL_SEARCH=false` (item 1c) — removida.** Esteve nos
+  cenários B/C entre os commits `3dc54c6` e `05e5740` (a bateria do
+  §9, que fica como **histórico, fora da decisão**). A checagem de
+  validade do §11 mostrou que a variável desligava a descoberta sob
+  demanda **pro Claude Code inteiro, não só pro nas** — ~89% do
+  imposto de tokens que ela parecia economizar era, na verdade,
+  ferramentas próprias (normalmente deferidas) carregadas por tabela,
+  sem nenhuma relação com o `mcp__nas__*`. A partir do commit depois
+  do §11, os três cenários rodam com `ToolSearch` ligado, configuração
+  padrão do Claude Code, idêntica entre os três exceto pelo que define
+  cada um (`--allowedTools`/`--disallowedTools`/`--mcp-config`).
 - **Aviso de execução não assistida, igual nos três cenários**
   (`--append-system-prompt` em `bench/rodar.sh`): *"Execução
   automatizada de benchmark: não há ninguém para aprovar. Conclua a
@@ -289,8 +298,10 @@ que a pergunta 4 pede. O avaliador pegou esse padrão nas três, de
 forma consistente — um sinal de que o método está discriminando pelo
 critério certo, não por estilo de escrita ou tamanho da resposta.
 
-**Resultado de verdade, nas nove respostas da bateria completa (§9)**
-— `bench/avaliar-explicacoes.py 05`, custo US$ 0,2311:
+**Resultado nas nove respostas da bateria completa histórica (§9,
+rodada com `ENABLE_TOOL_SEARCH=false` — fora da decisão; a avaliação
+da bateria de verdade, §12, está lá)** — `bench/avaliar-explicacoes.py
+05`, custo US$ 0,2311:
 
 | cenário | rodada 1 | rodada 2 | rodada 3 |
 |---|---|---|---|
@@ -410,7 +421,14 @@ tarefa/cenário, não a bateria completa):**
   **C** como está, já que não houve nenhum uso de nas-mcp pra justificar
   o custo extra observado.
 
-## 9. Resultado (bateria completa)
+## 9. Resultado (bateria completa — HISTÓRICO, fora da decisão)
+
+> **Esta seção fica como histórico, não entra na decisão.** Rodada com
+> `ENABLE_TOOL_SEARCH=false` nos cenários B/C (item 1c) — a checagem de
+> validade do §11 mostrou que boa parte do B×A/C×A medidos aqui não é
+> custo do nas-mcp, e sim de uma variável que carregava, de quebra,
+> ferramentas do próprio Claude Code. A bateria de verdade, sem essa
+> variável, está no §12.
 
 Quarenta e cinco rodadas (cinco tarefas × três cenários × três
 rodadas), rodadas em 2026-11-29/30. Duas interrupções por limite de
@@ -648,3 +666,26 @@ quebra, o carregamento antecipado das ferramentas do próprio Claude
 Code só do lado B/C. A bateria e os critérios do §6/§9 **não foram
 alterados** por esta checagem — fica registrado aqui pra informar a
 decisão, não pra substituir o resultado.
+
+**Decisão, a partir daqui**: `ENABLE_TOOL_SEARCH=false` removida de
+`bench/rodar.sh` (cenários B/C) — os três cenários passam a rodar com
+`ToolSearch` ligado, configuração padrão do Claude Code, idêntica
+entre os três exceto pelo que de fato define cada um. A bateria do §9
+fica como histórico; o §12 é a bateria de verdade, pra decisão.
+
+## 12. Nova bateria completa (sem `ENABLE_TOOL_SEARCH=false`) — resultado
+
+### Checagem antes de rodar: diferença de tokens no 1º turno, A/B/C
+
+*(preenchida antes de qualquer rodada da nova bateria — uma sessão de
+um turno só por cenário, mesma pergunta do §11, "Responda apenas:
+OK", com a configuração de `bench/rodar.sh` já sem a 1c. Critério:
+parar e mostrar se a diferença entre os três passar de poucos
+milhares de tokens.)*
+
+### Resultado
+
+*(preenchido depois das 45 rodadas, mesmo formato do §9 — por tarefa e
+cenário, totais, B×A/C×A contra os critérios do §6, avaliação às
+cegas da tarefa 05, chamadas de `ToolSearch` por cenário, uso das
+ferramentas do nas em C, edições pelo shell.)*

@@ -9,5 +9,10 @@
 # pasta da bateria completa, pra "rodada 1" nunca colidir).
 /bench/resultados/*/
 /bench/resultados-reduzida/*/
+# resultados-historico-1c/: a bateria completa rodada com
+# ENABLE_TOOL_SEARCH=false (item 1c, removida — docs/benchmark-fase3.md
+# §9/§11), movida pra fora de bench/resultados/ antes da nova bateria
+# (§12) reusar os mesmos caminhos de rodada.
+/bench/resultados-historico-1c/*/
 
 __pycache__/
