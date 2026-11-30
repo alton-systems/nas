@@ -561,3 +561,90 @@ documentando `Ctrl+t e`/`Ctrl+t r` no checkpoint automático de sessão
 medido em teclas/comandos, ao lado do que o Claude Code normal
 ofereceria pra fazer o mesmo — `git diff`/`git checkout` manual,
 anotado como referência, não como "perda" dele no placar.)*
+
+## 11. Checagem de validade: o que o `ENABLE_TOOL_SEARCH=false` (item 1c) realmente custou
+
+**Não muda a bateria nem os critérios dos §6/§9** — é uma checagem à
+parte, pedida antes da decisão, pra separar "custo do nas-mcp" de
+"custo de uma configuração aplicada só em B/C que pode não ter nada a
+ver com o nas". Nenhuma rodada nova da bateria; só cinco sessões de
+um turno só (`"Responda apenas: OK"`, sem nenhuma tarefa), mesmo
+modelo (`claude-sonnet-5`).
+
+### 1. O que a correção 1c mudou, exatamente
+
+Uma variável de ambiente, `ENABLE_TOOL_SEARCH=false`, colocada na
+frente do comando `claude -p` — **só** nos cenários **B** e **C**
+(`bench/rodar.sh`, commit `3dc54c6`); o cenário **A** nunca a recebe.
+Nenhuma flag de CLI, nenhuma entrada de `settings.json` — só essa
+variável, lida pelo processo filho. O resto da configuração de
+ferramentas (`--allowedTools`/`--disallowedTools`) não muda por causa
+dela.
+
+### 2. As cinco sondagens
+
+| probe | configuração | ferramentas no init | ferramentas `mcp__*` |
+|---|---|---|---|
+| (a) | cenário A (referência) | 27 | 0 |
+| (b) | cenário C, exatamente como na bateria | 38 | 12 (nas inteiro) |
+| (c) | cenário C, **sem** `ENABLE_TOOL_SEARCH=false` | 39 | 12 (nas inteiro) |
+| (d) | config de A + `ENABLE_TOOL_SEARCH=false`, **sem nenhum servidor MCP** | 26 | 0 |
+| (e) | cenário C, nas substituído por um servidor MCP mínimo com **1 ferramenta só** | 27 | 1 |
+
+| probe | tok. entrada | tok. criação cache | tok. leitura cache | **tok. total (1º turno)** | diferença vs. (a) |
+|---|---|---|---|---|---|
+| (a) | 2 | 9 856 | 18 370 | **28 228** | — |
+| (b) | 2 | 45 911 | 0 | **45 913** | **+17 685** |
+| (c) | 2 | 4 381 | 23 986 | **28 369** | **+141** |
+| (d) | 2 | 44 029 | 0 | **44 031** | **+15 803** |
+| (e) | 2 | 44 105 | 0 | **44 107** | **+15 879** |
+
+(nenhuma das cinco chamou `ToolSearch` — a pergunta "OK" não precisa
+de nenhuma ferramenta; o custo medido é só o de *carregar* o esquema,
+não o de usá-lo.)
+
+### 3. De onde vêm os ~17 900 tokens
+
+**Da suspeita confirmada — mas invertida do que o nome "correção"
+sugere.** A maior parte não é o nas: é o próprio Claude Code.
+
+- **(c) vs (a): +141 tokens.** Sem `ENABLE_TOOL_SEARCH=false`, o
+  cenário C (nas inteiro conectado, 12 ferramentas) custa
+  **praticamente o mesmo** que A — as ferramentas do nas ficam
+  deferidas (sob demanda, atrás de `ToolSearch`, igual a qualquer
+  ferramenta própria do Claude Code que não esteja no núcleo sempre
+  visível) e não custam quase nada enquanto não forem chamadas. Isso
+  é o oposto do que a etapa 1c presumia: a correção não "evitava um
+  custo" de `ToolSearch` — ela **trocava um custo pequeno e sob
+  demanda por um custo grande e fixo em toda chamada**.
+- **(d) vs (a): +15 803 tokens, sem nenhum servidor MCP conectado.**
+  Isso sozinho já é 89% do imposto de +17 685 observado em (b). A
+  variável `ENABLE_TOOL_SEARCH=false` desliga a descoberta sob demanda
+  **pra todo o Claude Code, não só pro nas** — as ferramentas próprias
+  que normalmente ficam deferidas (`CronCreate`, `Monitor`,
+  `WebFetch`, `WebSearch`, `NotebookEdit`, `ScheduleWakeup`,
+  `SendMessage`, e outras — a mesma lista que aparece como "deferred
+  tools" nesta própria sessão) passam a carregar o esquema inteiro de
+  uma vez, mesmo sem nenhum uso e sem nenhuma relação com o nas-mcp.
+- **(e) vs (d): +76 tokens**, pra uma ferramenta MCP real a mais (a
+  sonda de 1 ferramenta). **(b) vs (e): +1 806 tokens**, pras outras
+  onze ferramentas do nas. Juntando os dois: o nas-mcp inteiro (doze
+  ferramentas) custa, de verdade, algo entre **1,8 e 1,9 mil tokens**
+  por turno — próximo da estimativa do `tools/list` cru (~4 849
+  caracteres, ~1 200 tokens) que motivou a suspeita, não dos ~17 900
+  observados na bateria.
+- **Resumo da composição dos +17 685 tokens de (b)**: **~15 800
+  (89%) vêm de ferramentas do próprio Claude Code**, carregadas por
+  causa do `ENABLE_TOOL_SEARCH=false` e sem nenhuma relação com o nas;
+  **~1 900 (11%) vêm das definições do nas-mcp** de verdade.
+
+### Implicação pro §9 (não alterada aqui)
+
+Os números de B×A (+48,2%) e C×A (+45,3%) do §9 foram medidos com
+`ENABLE_TOOL_SEARCH=false` aplicado só em B/C — pela checagem acima,
+isso significa que boa parte (não toda) da diferença medida contra A
+não é causada pelo nas-mcp, e sim por essa variável ter ligado, de
+quebra, o carregamento antecipado das ferramentas do próprio Claude
+Code só do lado B/C. A bateria e os critérios do §6/§9 **não foram
+alterados** por esta checagem — fica registrado aqui pra informar a
+decisão, não pra substituir o resultado.
