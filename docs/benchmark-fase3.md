@@ -317,6 +317,12 @@ como sucesso — sem nenhuma diferença entre cenários: o padrão parece
 ser do modelo escolhendo esse tipo de exemplo, não de qual ferramenta
 usou pra investigar o código.
 
+**Na bateria de verdade (§12, sem a 1c), o padrão quebrou**: das nove
+respostas, 05/A/1 tirou 3,5 (abaixo do limite de sucesso) e 05/A/3
+tirou 5,0 (a primeira resposta, em toda a história deste benchmark, a
+identificar a divergência da pergunta 4 corretamente) — as outras
+sete ficaram em 4,0. Números completos no §12.
+
 ## 8. Bateria reduzida (exploratória)
 
 Rodada em 2026-11-25, depois das correções 1a/1b/1c (commits
@@ -699,7 +705,127 @@ gastar nela.
 
 ### Resultado
 
-*(preenchido depois das 45 rodadas, mesmo formato do §9 — por tarefa e
-cenário, totais, B×A/C×A contra os critérios do §6, avaliação às
-cegas da tarefa 05, chamadas de `ToolSearch` por cenário, uso das
-ferramentas do nas em C, edições pelo shell.)*
+Quarenta e cinco rodadas, rodadas em 2026-11-30, commit de partida
+`3bfc9bb`, binário `nas` do HEAD desta branch. Duas interrupções por
+limite de sessão da conta (em 3/45 e, antes, na checagem de tokens) —
+`bench/bateria-completa.sh` parou limpo as duas vezes e retomou do
+ponto exato onde parou.
+
+**Nota de verificação**: duas rodadas da tarefa 01 (C/2 e C/3) tinham
+`sucesso: false` pelo mesmo motivo do §9 — a heurística de
+`bench/verificar.py` procura "poda"/"prune" perto de "sessao" no nome
+do teste novo, e as duas usaram nomes válidos mas diferentes
+(`apagar_checkpoint_de_sessao_do_disco_nao_cria_um_segundo`,
+`checkpoint_automatico_nao_e_recriado_depois_que_a_poda_apaga_o_do_disco`
+— a segunda tem "poda" mas nunca "sessao"). Confirmado lendo a
+resposta de cada rodada e corrigido à mão nos dois `verification.json`.
+
+#### Por tarefa e cenário — média / mínimo / máximo (três rodadas)
+
+| tarefa | cenário | tok. total (média) | mín | máx | custo médio (US$) | chamadas (média) | tempo médio (s) | sucesso |
+|---|---|---|---|---|---|---|---|---|
+| 01 | A | 2 280 966 | 2 021 626 | 2 666 858 | 0,8767 | 34,0 | 213,3 | 3/3 |
+| 01 | B | 3 430 006 | 3 018 334 | 4 176 036 | 1,2293 | 51,0 | 276,3 | 3/3 |
+| 01 | C | 2 762 904 | 2 209 610 | 3 072 949 | 1,0247 | 40,3 | 243,0 | 3/3 |
+| 02 | A | 173 733 | 173 238 | 173 989 | 0,1210 | 4,0 | 27,0 | 3/3 |
+| 02 | B | 375 564 | 312 367 | 473 024 | 0,2061 | 9,7 | 53,3 | 3/3 |
+| 02 | C | 189 201 | 175 113 | 216 465 | 0,1317 | 4,3 | 29,7 | 3/3 |
+| 03 | A | 418 780 | 396 861 | 460 469 | 0,2007 | 10,3 | 56,0 | 3/3 |
+| 03 | B | 819 195 | 583 542 | 1 264 548 | 0,3473 | 19,7 | 92,3 | 3/3 |
+| 03 | C | 490 512 | 404 785 | 634 661 | 0,2441 | 10,3 | 56,7 | 3/3 |
+| 04 | A | 604 061 | 344 631 | 999 943 | 0,2678 | 15,3 | 80,7 | 3/3 |
+| 04 | B | 1 213 687 | 1 106 851 | 1 381 137 | 0,4489 | 31,7 | 124,7 | 3/3 |
+| 04 | C | 843 830 | 549 967 | 998 642 | 0,3377 | 19,7 | 98,0 | 3/3 |
+| 05 | A | 149 956 | 101 952 | 206 370 | 0,1338 | 3,3 | 47,0 | **2/3** |
+| 05 | B | 135 544 | 123 568 | 155 850 | 0,1170 | 4,0 | 37,7 | 3/3 |
+| 05 | C | 134 697 | 101 089 | 168 049 | 0,1088 | 3,0 | 26,3 | 3/3 |
+
+Tarefa 05: sucesso vem da avaliação às cegas (abaixo), não de
+`bench/verificar.py` — e, diferente de todas as baterias anteriores,
+**não deu 4,0/5,0 uniforme esta vez**: 05/A/1 tirou 3,5 (abaixo do
+limite de sucesso "pelo menos 4" que a própria tarefa define),
+05/A/3 tirou 5,0 (a única resposta, em toda a história deste
+benchmark, que identificou corretamente a divergência da pergunta
+4), e as outras sete ficaram em 4,0. Notas completas:
+
+| cenário\rodada | 1 | 2 | 3 |
+|---|---|---|---|
+| A | 3,5 | 4,0 | **5,0** |
+| B | 4,0 | 4,0 | 4,0 |
+| C | 4,0 | 4,0 | 4,0 |
+
+#### Totais por cenário (soma das quinze rodadas)
+
+| cenário | tokens no total | custo (US$) | sucesso (01-04, mecânica) |
+|---|---|---|---|
+| A | 10 882 492 | 4,7996 | 15/15 |
+| B | 17 921 985 | 7,0461 | 15/15 |
+| C | 13 263 431 | 5,5413 | 15/15 |
+
+#### Contra os critérios do §6
+
+| comparação | tokens totais | diferença | critério | resultado |
+|---|---|---|---|---|
+| B × A | B = 17 921 985 / A = 10 882 492 | **+64,7%** | ≤ 25% a mais | **fora do critério** |
+| C × A | C = 13 263 431 / A = 10 882 492 | **+21,9%** | ≤ 10% a mais | **fora do critério** |
+
+Taxa de sucesso, com a tarefa 05 pela avaliação às cegas: **A = 14/15
+(93,3%)**, **B = 15/15 (100%)**, **C = 15/15 (100%)** — B e C passam
+a parte de sucesso dos seus critérios (igual ou maior que A); nenhum
+dos dois passa a parte de tokens.
+
+#### Chamadas de `ToolSearch`, por cenário (soma das quinze rodadas)
+
+| cenário | chamadas de `ToolSearch` |
+|---|---|
+| A | 0 |
+| B | **18** |
+| C | 0 |
+
+Sem `ENABLE_TOOL_SEARCH=false`, o cenário B — que não pode recorrer
+a `Read`/`Edit`/`Write`/`MultiEdit` — precisa descobrir o esquema das
+ferramentas `mcp__nas__*` sob demanda antes de cada primeiro uso,
+gerando um custo de turnos real (18 chamadas em 15 rodadas, quase
+uma por rodada). O cenário C nunca chamou `ToolSearch` nenhuma vez —
+consistente com nunca ter usado nenhuma ferramenta do nas (abaixo):
+sem precisar da ferramenta, nunca precisa procurá-la.
+
+#### Uso das ferramentas do nas no cenário C
+
+**Nenhuma, de novo — a quarta vez consecutiva** (ensaio, reduzida,
+bateria histórica do §9, e agora esta): zero chamadas a qualquer
+ferramenta `mcp__nas__*` nas quinze rodadas de C, com ou sem
+`ENABLE_TOOL_SEARCH=false`. Não é um artefato da configuração
+removida — é um padrão que se repete em toda configuração testada.
+
+#### Edições pelo shell, por cenário (soma das quinze rodadas)
+
+| cenário | edições via shell |
+|---|---|
+| A | 0 |
+| B | **10** |
+| C | 1 |
+
+Diferente das baterias anteriores (onde essa contagem era quase
+sempre zero): o cenário B, sem `Read`/`Edit`/`Write`/`MultiEdit` e sem
+`ENABLE_TOOL_SEARCH=false`, recorreu mais a `sed -i`/`cat >`/redirecionamentos
+de verdade pra arquivos do projeto — plausivelmente parte do mesmo
+efeito que gerou as 18 chamadas de `ToolSearch`: menos cômodo que
+antes (sem o esquema pré-carregado), o modelo às vezes contornou pelo
+shell em vez de esperar a ferramenta certa. Não investigado caso a
+caso aqui — fica registrado como diferença observável, não como
+conclusão.
+
+#### Leitura, sem tirar conclusão de produto
+
+- **C × A caiu de +45,3% (§9, com a 1c) pra +21,9% (aqui, sem ela)**
+  — quase a metade, consistente com a checagem de validade (§11):
+  boa parte do custo medido antes não era do nas-mcp. Ainda acima do
+  critério de +10%.
+- **B × A piorou, de +48,2% (§9) pra +64,7% (aqui)** — sem o esquema
+  pré-carregado, B paga de verdade o custo de descobrir as
+  ferramentas do nas sob demanda (as 18 chamadas de `ToolSearch`
+  acima) inteiro, toda vez que precisa delas — e precisa, porque é o
+  único cenário sem `Read`/`Edit`/`Write`/`MultiEdit` pra recorrer.
+- **C nunca usou o nas-mcp, nas quatro configurações testadas até
+  aqui.** Isso não mudou com a remoção da 1c.
