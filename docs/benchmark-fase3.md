@@ -289,6 +289,23 @@ que a pergunta 4 pede. O avaliador pegou esse padrão nas três, de
 forma consistente — um sinal de que o método está discriminando pelo
 critério certo, não por estilo de escrita ou tamanho da resposta.
 
+**Resultado de verdade, nas nove respostas da bateria completa (§9)**
+— `bench/avaliar-explicacoes.py 05`, custo US$ 0,2311:
+
+| cenário | rodada 1 | rodada 2 | rodada 3 |
+|---|---|---|---|
+| A | 4,0 | 4,0 | 4,0 |
+| B | 4,0 | 4,0 | 4,0 |
+| C | 4,0 | 4,0 | 4,0 |
+
+**As nove respostas tiraram exatamente 4,0 de 5,0** — todas erraram a
+mesma pergunta 4, pelo mesmo motivo do teste do método acima (exemplo
+sem quebra de linha final). Como "pelo menos 4" é o próprio limite de
+sucesso que a tarefa define (`bench/tarefas/05-...md`), as nove contam
+como sucesso — sem nenhuma diferença entre cenários: o padrão parece
+ser do modelo escolhendo esse tipo de exemplo, não de qual ferramenta
+usou pra investigar o código.
+
 ## 8. Bateria reduzida (exploratória)
 
 Rodada em 2026-11-25, depois das correções 1a/1b/1c (commits
@@ -395,21 +412,145 @@ tarefa/cenário, não a bateria completa):**
 
 ## 9. Resultado (bateria completa)
 
-*(preenchido depois das quarenta e cinco rodadas — com `bench/resumir`
-e `bench/avaliar-explicacoes.py 05`. Vazio até lá. Formato planejado:)*
+Quarenta e cinco rodadas (cinco tarefas × três cenários × três
+rodadas), rodadas em 2026-11-29/30. Duas interrupções por limite de
+sessão da conta no meio do caminho (em 19/45 e, antes disso, na
+primeira tentativa da reduzida) — `bench/bateria-completa.sh` parou
+limpo as duas vezes, sem processo órfão, e retomou do ponto exato
+onde parou depois do limite resetar, pulando as rodadas já completas.
 
-- por tarefa e cenário: média, mínimo e máximo de tokens no total,
-  custo, chamadas de ferramenta, tempo de parede e taxa de sucesso
-  (três rodadas cada);
-- totais por cenário (soma das cinco tarefas);
-- **B × A** e **C × A** contra os critérios do §6 (sucesso igual ou
-  maior; B no máximo +25%, C no máximo +10% em tokens totais);
-- uso das ferramentas do nas no cenário C (quais, quantas vezes —
-  como no §8, mas agora com dados reais de uso, não só zero);
-- edições pelo shell nos três cenários (a mesma heurística do §4,
-  revisada pra não confundir redirecionamento de inspeção com edição
-  de verdade — ver a ressalva do §8 sobre o falso-positivo da tarefa
-  04/C).
+**Nota de qualidade de dado**: a rodada 05/A/2 registrou "tempo de
+parede" de 31101s (quase 9 horas) — um artefato de medição (o
+ambiente provavelmente ficou suspenso/pausado entre uma chamada e
+outra desta sessão, não um tempo de execução real; o custo e os
+tokens dessa rodada, que vêm da API, não são afetados, só o
+cronômetro local). Excluída dos cálculos de tempo médio abaixo.
+
+### Por tarefa e cenário — média / mínimo / máximo (três rodadas)
+
+| tarefa | cenário | tok. total (média) | mín | máx | custo médio (US$) | chamadas (média) | tempo médio (s) | sucesso |
+|---|---|---|---|---|---|---|---|---|
+| 01 | A | 2 451 990 | 2 269 586 | 2 625 553 | 0,9306 | 37,7 | 240,0 | 3/3 |
+| 01 | B | 3 601 359 | 2 865 226 | 4 380 256 | 1,2404 | 43,3 | 258,0 | 3/3 |
+| 01 | C | 3 433 400 | 3 254 809 | 3 551 674 | 1,1767 | 41,0 | 270,0 | 3/3 |
+| 02 | A | 189 459 | 173 289 | 216 460 | 0,1324 | 4,3 | 31,3 | 3/3 |
+| 02 | B | 302 040 | 299 521 | 305 284 | 0,1541 | 5,0 | 35,3 | 3/3 |
+| 02 | C | 318 953 | 316 502 | 323 108 | 0,1599 | 5,0 | 34,0 | 3/3 |
+| 03 | A | 431 781 | 403 835 | 486 089 | 0,2323 | 10,7 | 66,7 | 3/3 |
+| 03 | B | 551 424 | 416 189 | 723 342 | 0,2719 | 14,0 | 58,0 | 3/3 |
+| 03 | C | 558 104 | 487 639 | 648 900 | 0,2714 | 9,3 | 63,3 | 3/3 |
+| 04 | A | 693 790 | 411 776 | 900 222 | 0,2936 | 17,7 | 91,7 | 3/3 |
+| 04 | B | 1 183 288 | 1 003 026 | 1 342 450 | 0,4035 | 23,3 | 108,3 | 3/3 |
+| 04 | C | 1 169 622 | 1 023 009 | 1 441 100 | 0,4072 | 21,0 | 110,3 | 3/3 |
+| 05 | A | 145 533 | 133 120 | 169 717 | 0,1543 | 3,0 | 28,0\* | 4/4,0 pts |
+| 05 | B | 160 003 | 142 910 | 190 762 | 0,1549 | 2,3 | 34,0 | 4/4,0 pts |
+| 05 | C | 206 212 | 154 616 | 259 278 | 0,1793 | 3,0 | 40,3 | 4/4,0 pts |
+
+\* média de duas rodadas (exclui 05/A/2, ver nota de qualidade acima).
+Sucesso da tarefa 05 = nota da avaliação às cegas (§7), não
+`bench/verificar.py` — as nove respostas tiraram exatamente 4,0/5,0
+em todos os cenários e rodadas (abaixo).
+
+### Totais por cenário (soma das quinze rodadas — cinco tarefas × três rodadas)
+
+| cenário | tokens no total | custo (US$) | taxa de sucesso (01-04, mecânica) |
+|---|---|---|---|
+| A | 11 737 659 | 5,2296 | 15/15 |
+| B | 17 394 343 | 6,6744 | 15/15 |
+| C | 17 058 874 | 6,5834 | 15/15 |
+
+### Contra os critérios do §6
+
+| comparação | tokens totais | diferença | critério | resultado |
+|---|---|---|---|---|
+| B × A | B = 17 394 343 / A = 11 737 659 | **+48,2%** | ≤ 25% a mais | **fora do critério** |
+| C × A | C = 17 058 874 / A = 11 737 659 | **+45,3%** | ≤ 10% a mais | **fora do critério** |
+
+Taxa de sucesso: ✅ 15/15 nos três cenários pras tarefas 01-04
+(verificação objetiva); tarefa 05, nos três cenários, com nota 4,0/5,0
+em todas as nove respostas (acima do limite de "pelo menos 4" que o
+próprio critério da tarefa define como sucesso — ver §7) — sem
+diferença de sucesso entre cenários em nenhuma tarefa.
+
+**Isto inverte a direção que a bateria reduzida (§8, n=1 por
+tarefa/cenário) tinha sugerido** — lá, B tinha saído 9,6% mais barato
+que A. Com três rodadas por célula, a variância entre rodadas da
+mesma tarefa/cenário é grande (ex.: tarefa 01/B variou de 2 865 226 a
+4 380 256 tokens — quase 53% de diferença entre a melhor e a pior
+rodada da mesma tarefa, mesmo cenário), e a média das três ficou acima
+de A em toda tarefa, nos dois cenários B e C — a amostra de 1 da
+reduzida não era representativa.
+
+### Uso das ferramentas do nas no cenário C
+
+**Nenhuma, de novo.** Nas quinze rodadas (cinco tarefas × três
+rodadas), zero chamadas a qualquer ferramenta `mcp__nas__*` —
+confirmado por `bench/resumir --json` e por inspeção direta das
+transcrições. O padrão da bateria reduzida (§8) se manteve com a
+amostra maior: com as duas opções disponíveis, o modelo nunca
+escolheu o nas-mcp.
+
+### Edições pelo shell, por cenário (soma das quinze rodadas)
+
+| cenário | edições via shell |
+|---|---|
+| A | 1 |
+| B | 0 |
+| C | 0 |
+
+A única ocorrência (tarefa 01, cenário A, rodada 2) foi
+`cargo test 2>&1 > test_out.log` — um redirecionamento que cria um
+arquivo de log dentro do próprio worktree (não via `Edit`/`Write`),
+capturado corretamente pela heurística (não é o falso-positivo do §8,
+que era especificamente sobre destino em `/tmp`).
+
+### Por que C custa mais que A — confirmado na bateria completa
+
+A mesma explicação do ensaio/bateria reduzida (sem buffer
+compartilhado ainda, ADR 0006 §2/§8) se confirma com uma amostra bem
+maior (quinze pares A/C, não um só):
+
+1. **Lista de ferramentas na sessão — a causa raiz, 100% consistente**:
+   o evento `system` (init) de **todas as 15 rodadas** de A lista
+   exatamente **27** ferramentas; de **todas as 15** rodadas de C,
+   exatamente **38** — as 11 ferramentas extra são o conjunto inteiro
+   do `nas-mcp` (12 comandos, menos a sobreposição de uma). Essa lista
+   faz parte do prompt de sistema, presente (e cobrada) em **toda**
+   chamada à API da sessão, usada ou não.
+2. **O imposto por turno é de ~17 882 tokens, e se repete em 13 das 15
+   rodadas.** Comparando o `cache_read` no primeiro turno de cada par
+   (tarefa, rodada) entre A e C, a diferença é exatamente +17 882
+   tokens em 13 dos 15 pares — um número quase idêntico ao achado na
+   bateria reduzida (+17 685/+17 882). As duas exceções (-18 379 e
+   +36 261 num par; 0 e +36 261 em outros dois) vêm de cache
+   compartilhado entre rodadas próximas no tempo (a infraestrutura de
+   cache da Anthropic reaproveita um prefixo igual de uma rodada
+   anterior do mesmo cenário, trocando `cache_read` por
+   `cache_creation` sem mudar o tamanho total do contexto) — ruído de
+   tempo de execução, não uma inconsistência no mecanismo.
+3. **Turnos: não é a causa — varia nos dois sentidos.** Média de
+   turnos por tarefa, A vs. C: tarefa 01 (38,7 vs. 42,0), 02 (5,3 vs.
+   6,0), 03 (11,7 vs. **10,3** — C com *menos* turnos), 04 (17,3 vs.
+   20,0), 05 (4,0 vs. 4,0 — idênticos). Se "mais turnos" fosse a
+   causa, C nunca teria menos turnos que A (tarefa 03) nem o mesmo
+   número exato (tarefa 05) e ainda custar mais — a tarefa 05 é a
+   prova mais limpa: mesmo número de turnos, mesmas ferramentas
+   chamadas (`Read`×1, `Grep`×2, nenhuma edição), e C ainda custa
+   41,7% mais, só pela lista de ferramentas maior presente em cada um
+   desses turnos idênticos.
+4. **`ToolSearch`: não aparece mais.** Zero chamadas a `ToolSearch` em
+   qualquer rodada de B ou C — a correção 1c
+   (`ENABLE_TOOL_SEARCH=false`) funcionou; o esquema das doze
+   ferramentas chega de uma vez no início da sessão, sem descoberta
+   sob demanda.
+5. **Composição de chamadas, somada nas 15 rodadas de cada cenário**:
+   A = `{Read: 48, Grep: 60, Edit: 47, Bash: 65}` (220 chamadas); C =
+   `{Bash: 75, Grep: 67, Read: 52, Glob: 2, Edit: 42}` (238 chamadas)
+   — parecido em composição e só um pouco maior no total (+8%), bem
+   menos do que explicaria uma diferença de tokens de +45%. **Variação
+   de modelo existe** (mais `Bash`, menos `Edit` em C) mas é um fator
+   secundário, de magnitude pequena — a lista de ferramentas (item 1/2)
+   segue sendo o fator dominante, em toda tarefa, sem excessão.
 
 ## 10. Integridade e rastreabilidade
 

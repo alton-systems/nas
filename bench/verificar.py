@@ -30,31 +30,31 @@ def cargo_test_ok(worktree):
 
 
 def check_01(worktree):
-    # nenhuma das duas funções chama nas_history::list_checkpoints, e
-    # existe um teste novo (heurística: nome de teste mencionando
-    # "poda" ou "prune" perto de "sessao"/"session") — em QUALQUER
-    # arquivo do crate, não só registry.rs: um teste de ponta a ponta
-    # pra isto plausivelmente mora em commands.rs, ao lado dos outros
-    # testes de checkpoint de sessão (ensaio da etapa 3f-prep PASSO 1
-    # pegou esse caso real: a implementação estava certa, só a
-    # verificação é que procurava no arquivo errado).
-    texto = Path(worktree, "crates/nas-commands/src/registry.rs").read_text()
-    m = re.search(
-        r"fn prepare_session_checkpoint.*?\n\}\n.*?fn session_checkpoint_exists.*?\n\}",
-        texto,
-        re.S,
-    )
-    bloco = m.group(0) if m else texto
-    sem_list_checkpoints = "list_checkpoints" not in bloco
-
+    # Checagem por sinal positivo, não por ausência (revisão pós-
+    # bateria-completa: a versão anterior procurava um bloco entre
+    # "fn prepare_session_checkpoint" e "fn session_checkpoint_exists"
+    # e checava a ausência de "list_checkpoints" nele — mas a maioria
+    # das implementações corretas renomeia ou remove
+    # session_checkpoint_exists (troca por has_session_checkpoint/
+    # mark_session_checkpoint), o que faz a regex não casar e cair no
+    # fallback de escanear o arquivo inteiro, achando "list_checkpoints"
+    # em outro lugar legítimo — falso-negativo confirmado à mão em 6
+    # das 9 rodadas da tarefa 01 na bateria completa). Procura, em vez
+    # disso, o sinal positivo que toda implementação correta usou: um
+    # marcador em memória (has_session_checkpoint/mark_session_checkpoint,
+    # ou um HashSet de (agent, session) com nome parecido) em qualquer
+    # arquivo do crate.
     texto_crate = "\n".join(
         p.read_text() for p in Path(worktree, "crates/nas-commands/src").glob("*.rs")
+    )
+    tem_marcador_em_memoria = bool(
+        re.search(r"has_session_checkpoint|mark_session_checkpoint|session_checkpoints?\w*:\s*HashSet", texto_crate)
     )
     tem_teste_novo = bool(
         re.search(r"fn \w*(poda|prune)\w*sessao\w*|fn \w*sessao\w*(poda|prune)\w*", texto_crate)
     )
-    return sem_list_checkpoints and tem_teste_novo, {
-        "sem_list_checkpoints_no_bloco": sem_list_checkpoints,
+    return tem_marcador_em_memoria and tem_teste_novo, {
+        "tem_marcador_em_memoria": tem_marcador_em_memoria,
         "teste_novo_encontrado_por_heuristica": tem_teste_novo,
         "nota": "heurística de nome de teste pode falhar num nome válido "
         "mas diferente — revisar à mão se tem_teste_novo vier falso",
