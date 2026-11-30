@@ -15,12 +15,14 @@ qualquer rodada real — ADR 0006 §7).
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RESULTADOS = REPO_ROOT / "bench" / "resultados"
+RESULTADOS_REDUZIDA = REPO_ROOT / "bench" / "resultados-reduzida"
 
 
 def carregar_rodada(dir_rodada: Path):
@@ -154,6 +156,11 @@ def contar_retrabalho(transcript_path: Path) -> int:
 
 
 SHELL_EDIT_MARCADORES = ["sed -i", "cat >", "cat <<", "tee ", "perl -i", " > ", " >> "]
+# Redirecionamentos pra um destino fora do projeto (inspeção de saída
+# de comando, não edição de verdade) — revisão pós-bateria-reduzida,
+# que encontrou exatamente esse falso-positivo na tarefa 04/cenário C
+# (`cargo test --workspace > /tmp/test_out.log`, duas vezes).
+REDIRECIONAMENTO_INOCENTE = re.compile(r">>?\s*/(tmp|dev/null)\b")
 
 
 def contar_edicoes_via_shell(transcript_path: Path) -> int:
@@ -173,19 +180,32 @@ def contar_edicoes_via_shell(transcript_path: Path) -> int:
             if bloco.get("type") != "tool_use" or bloco.get("name") != "Bash":
                 continue
             comando = bloco.get("input", {}).get("command", "")
-            if any(marcador in comando for marcador in SHELL_EDIT_MARCADORES):
-                total += 1
+            if not any(marcador in comando for marcador in SHELL_EDIT_MARCADORES):
+                continue
+            # "cat >"/"sed -i"/etc. continuam contando sempre — só o
+            # ">"/">>" solto (o marcador mais genérico, e o único
+            # responsável pelo falso-positivo observado) é descartado
+            # quando o destino é claramente fora do projeto.
+            if REDIRECIONAMENTO_INOCENTE.search(comando) and not any(
+                m in comando for m in ("sed -i", "cat >", "cat <<", "tee ", "perl -i")
+            ):
+                continue
+            total += 1
     return total
 
 
 def coletar(filtro):
-    """`filtro`: "reduzida" (rodada numérica, cenário A/B/C),
-    "ensaio" (rodada == "ensaio", qualquer nome de cenário — inclui o
-    ensaio antigo normal/nas) ou "tudo" (sem filtro)."""
+    """`filtro`: "reduzida" (lê de bench/resultados-reduzida/, as
+    quinze rodadas exploratórias — namespace separado desde a revisão
+    pós-benchmark, item 3, pra nunca colidir com a rodada 1 de verdade
+    da bateria completa), "ensaio" (rodada == "ensaio", dentro de
+    bench/resultados/ — o ensaio antigo normal/nas) ou "tudo" (bateria
+    completa, bench/resultados/, sem filtro de nome de rodada)."""
     linhas = []
-    if not RESULTADOS.exists():
+    base = RESULTADOS_REDUZIDA if filtro == "reduzida" else RESULTADOS
+    if not base.exists():
         return linhas
-    for tarefa_dir in sorted(RESULTADOS.iterdir()):
+    for tarefa_dir in sorted(base.iterdir()):
         if not tarefa_dir.is_dir():
             continue
         for cenario_dir in sorted(tarefa_dir.iterdir()):
@@ -195,7 +215,7 @@ def coletar(filtro):
                 if not rodada_dir.is_dir():
                     continue
                 is_ensaio = rodada_dir.name == "ensaio"
-                if filtro == "reduzida" and is_ensaio:
+                if filtro == "tudo" and is_ensaio:
                     continue
                 if filtro == "ensaio" and not is_ensaio:
                     continue
