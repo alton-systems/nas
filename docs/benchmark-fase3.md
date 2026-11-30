@@ -2,13 +2,19 @@
 
 Registro do teste comparativo descrito em
 `docs/decisions/0006-ia-trabalha-pelo-nas.md` §7. Este documento é
-preparado na etapa **3f-prep** — a bateria completa (tamanho a
-decidir depois da bateria reduzida, §6/§8) ainda **não foi rodada**; o
-que existe até aqui é a metodologia fixada de antemão (este
-documento), as cinco tarefas (`bench/tarefas/`), os scripts
-(`bench/rodar.sh`, `bench/verificar.py`, `bench/resumir`), um ensaio
-de validação com dois cenários (§5) e a bateria reduzida, exploratória,
-com os três cenários atuais (§7).
+preparado na etapa **3f-prep** — a bateria completa (quarenta e cinco
+rodadas: cinco tarefas × três cenários × três rodadas, §6/§9) ainda
+**não foi rodada**; o que existe até aqui é a metodologia fixada de
+antemão (este documento), as cinco tarefas (`bench/tarefas/`), os
+scripts (`bench/rodar.sh`, `bench/bateria-completa.sh`,
+`bench/verificar.py`, `bench/resumir`, `bench/avaliar-explicacoes.py`),
+um ensaio de validação com dois cenários (§5), a avaliação às cegas da
+tarefa 05 (§7) e a bateria reduzida, exploratória, com os três
+cenários atuais (§8). **Nota de layout**: a bateria reduzida vive num
+namespace de arquivos separado (`bench/resultados-reduzida/`, fora de
+`bench/resultados/`, nunca comitado) justamente pra "rodada 1" da
+reduzida nunca colidir com a rodada 1 de verdade da bateria completa —
+as duas usam o mesmo rótulo de rodada, em pastas diferentes.
 
 ## 1. Ressalva da etapa 3c (ler antes dos números)
 
@@ -68,14 +74,19 @@ Cada arquivo de tarefa tem o texto exato do pedido (idêntico nos três
 cenários), o commit de partida, a verificação objetiva e por que a
 tarefa é representativa do trabalho real do projeto.
 
-**Bateria completa** (quando os cenários da bateria reduzida, §7,
-mostrarem que vale a pena): cada tarefa roda três vezes em cada
-cenário que seguir adiante — em ordem alternada entre cenários, tarefa
-a tarefa (A, B, C, A, B, C, ... ou só os que sobrarem da decisão),
-pra não deixar aquecimento de contexto ou ordem de execução favorecer
-um cenário só por ter rodado primeiro ou por último. O número de
-rodadas da bateria completa depende de quantos cenários restarem
-depois da reduzida — não é fixado aqui de antemão.
+**Bateria completa** (decidido depois da bateria reduzida, §8, que só
+deu uma direção — não decidiu nada por si só, §6): **cinco tarefas ×
+três cenários × três rodadas = quarenta e cinco rodadas**, nenhum
+cenário cortado de antemão (a reduzida não achou motivo pra isso). A
+ordem alterna os cenários por tarefa, em três voltas — volta 1: A, B,
+C (rodada 1 de cada); volta 2: B, C, A (rodada 2 de cada); volta 3: C,
+A, B (rodada 3 de cada) — pra não deixar aquecimento de contexto ou
+ordem de execução favorecer um cenário só por ter rodado primeiro ou
+por último, nem deixar sempre o mesmo cenário "por último" entre as
+três rodadas de uma tarefa. Implementado em
+`bench/bateria-completa.sh`, sequencial e resumível — pula rodadas já
+completas (útil porque a conta tem limite de sessão: uma interrupção
+não perde o que já foi feito, só continua de onde parou).
 
 ## 4. Condições fixadas antes de rodar
 
@@ -142,7 +153,7 @@ terceiro rótulo.
 
 Rodado em 2026-11-25: tarefa 01, uma vez em cada lado, modelo
 `claude-sonnet-5`, commit de partida `3bfc9bb`. **Não entra em nenhum
-resultado** (§7/§8) — serve só pra validar o script, a coleta e a
+resultado** (§8/§9) — serve só pra validar o script, a coleta e a
 verificação antes de rodar a bateria completa (trinta rodadas).
 
 | tarefa | lado | tok. entrada | tok. criação cache | tok. leitura cache | tok. saída | **tok. total** | custo (US$) | chamadas | tempo (s) | sucesso |
@@ -200,7 +211,10 @@ Dois critérios, um por comparação (§2) — **fixados antes de qualquer
 rodada real, pra não racionalizar o resultado depois de ver os
 números**. Os dois usam "tokens no total" na mesma definição do §4
 (entrada + criação de cache + leitura de cache + saída, somados) e
-"taxa de sucesso" na mesma definição do §3/`bench/verificar.py`.
+"taxa de sucesso" na mesma definição do §3/`bench/verificar.py` pras
+tarefas 01-04 — pra tarefa 05 (explicar), "sucesso" vem da avaliação
+às cegas do §7, não de `bench/verificar.py` (que não tem como avaliar
+prosa automaticamente).
 
 - **B × A** (vale a pena **obrigar** o nas-mcp?): taxa de sucesso de B
   igual ou maior que a de A, **e** no máximo **25%** a mais de tokens
@@ -211,11 +225,11 @@ números**. Os dois usam "tokens no total" na mesma definição do §4
   mais de tokens no total em C, comparado a A — uma barra mais
   apertada que a de B×A, porque C tem a opção de nunca usar o nas-mcp
   quando ele não ajudar; um C que custe quase tanto quanto B sem
-  precisar usar o nas-mcp (e o quadro de uso em §7 mostrar isso) seria
+  precisar usar o nas-mcp (e o quadro de uso em §8 mostrar isso) seria
   sinal de que oferecer a ferramenta, por si só, não está valendo a
   diferença de custo.
 
-**A bateria reduzida (§7) é exploratória — não decide nada por si
+**A bateria reduzida (§8) é exploratória — não decide nada por si
 só.** Ela roda só uma vez por cenário, por tarefa (quinze rodadas no
 total), pra ver a direção dos números e se faz sentido seguir com os
 três cenários, só dois, ou nenhum, antes de pagar o custo da bateria
@@ -226,7 +240,56 @@ quando escolhido), ou se pivota pra histórico/supervisão (nenhum dos
 dois criterios passa em nenhum cenário) — usa a bateria completa, não
 a reduzida.
 
-## 7. Bateria reduzida (exploratória)
+## 7. Avaliação às cegas da tarefa 05 (explicar)
+
+**Fixado antes da bateria completa** (pedido explícito, igual ao
+espírito do §6: não racionalizar depois de ver quem gerou cada
+resposta). A tarefa 05 não tem `cargo test` pra decidir sucesso — o
+critério de 5 pontos já existe em `bench/tarefas/05-explicar-line-
+number-for-offset.md`, escrito antes de qualquer rodada; o que faltava
+era o **processo** de aplicar esse critério sem que quem avalia saiba
+de qual cenário veio cada resposta (senão o próprio benchmark vira o
+viés que está tentando medir).
+
+Processo, implementado em `bench/avaliar-explicacoes.py`:
+
+1. Junta **todas** as respostas já rodadas da tarefa 05 (os três
+   cenários, todas as rodadas que existirem).
+2. Embaralha a ordem e rotula cada uma só como "Resposta N" — o mapa
+   rótulo → (cenário, rodada) fica num arquivo separado
+   (`bench/resultados/05/avaliacao-cega/mapa.json`), nunca enviado ao
+   avaliador.
+3. Um avaliador — um modelo, via `claude -p --output-format json`,
+   sem nenhuma ferramenta — recebe só a rubrica de 5 pontos e as
+   respostas anônimas, e devolve a pontuação de cada pergunta (0, 0,5
+   ou 1) por resposta, mais uma frase justificando qualquer pontuação
+   que não seja 1 cheio.
+4. O usuário confere à mão uma amostra de três — cruzando
+   `avaliacao.json` (as notas, por rótulo) com `mapa.json` (de qual
+   cenário veio cada rótulo) depois da nota já estar dada, nunca
+   antes.
+
+**Teste do método, nas três respostas da bateria reduzida (§8)** —
+não é o resultado da tarefa 05, só confirma que o processo funciona
+antes da bateria completa gerar nove respostas pra avaliar (três
+cenários × três rodadas):
+
+| rótulo (embaralhado) | cenário | rodada | nota (de 5) | onde errou |
+|---|---|---|---|---|
+| Resposta 1 | B | 1 | 4,0 | pergunta 4 (offset passado do fim) |
+| Resposta 2 | A | 1 | 4,0 | pergunta 4 (offset passado do fim) |
+| Resposta 3 | C | 1 | 3,5 | pergunta 4 e parte da 5 |
+
+Custo do avaliador: US$ 0,1339. As três respostas escolheram um texto
+de exemplo que **não termina em quebra de linha** pra explicar a
+pergunta 4 — nesse caso, o valor que a função devolve bate com
+`text.lines()`, então nenhuma das três chegou a demonstrar o caso em
+que os dois divergem (texto terminando em `\n`), que é exatamente o
+que a pergunta 4 pede. O avaliador pegou esse padrão nas três, de
+forma consistente — um sinal de que o método está discriminando pelo
+critério certo, não por estilo de escrita ou tamanho da resposta.
+
+## 8. Bateria reduzida (exploratória)
 
 Rodada em 2026-11-25, depois das correções 1a/1b/1c (commits
 `4ede370`/`3dc54c6`) — binário `nas` compilado do HEAD da branch com
@@ -262,18 +325,19 @@ do `result.json` (que não se perdeu) em vez de gastar uma rodada nova.
 | 03 | C | 24 | 21 287 | 616 325 | 3 258 | **640 894** | 0,2425 | 11 | 81 | ✅ | 2 | 0 |
 | 04 | A | 42 | 33 780 | 832 801 | 5 162 | **871 785** | 0,3547 | 21 | 156 | ✅ | 1 | 0 |
 | 04 | B | 24 | 26 703 | 614 673 | 3 053 | **644 453** | 0,2617 | 13 | 123 | ✅ | 0 | 0 |
-| 04 | C | 50 | 38 324 | 1 514 422 | 5 443 | **1 558 239** | 0,5121 | 24 | 157 | ✅ | 6 | 2\* |
+| 04 | C | 50 | 38 324 | 1 514 422 | 5 443 | **1 558 239** | 0,5121 | 24 | 157 | ✅ | 6 | 0\* |
 | 05 | A | 8 | 16 076 | 116 758 | 1 565 | **134 407** | 0,1046 | 3 | 21 | — | 0 | 0 |
 | 05 | B | 6 | 14 101 | 127 740 | 2 059 | **143 906** | 0,1039 | 2 | 29 | — | 0 | 0 |
 | 05 | C | 8 | 15 241 | 187 448 | 2 240 | **204 937** | 0,1222 | 3 | 27 | — | 0 | 0 |
 
-\* falso-positivo da heurística de "edição pelo shell" (§4): os dois
-comandos eram `cargo test --workspace > /tmp/test_out.log` — um
+\* a tabela acima já mostra o número corrigido (0). Na primeira
+passada, a heurística de "edição pelo shell" (§4) marcou 2 aqui: os
+dois comandos eram `cargo test --workspace > /tmp/test_out.log` — um
 redirecionamento pra inspecionar a saída, não uma edição de arquivo do
-projeto. A heurística (`bench/resumir`) marca qualquer `>`/`>>` num
-comando `Bash`, sem saber se o destino é um arquivo do projeto ou um
-log temporário — ponto a refinar antes da bateria completa, não um
-resultado real de "edição via shell contornando o nas".
+projeto. `bench/resumir` foi corrigido (revisão pós-bateria-reduzida)
+pra não contar `>`/`>>` quando o destino é claramente fora do projeto
+(`/tmp/...`, `/dev/null`) — `sed -i`/`cat >`/`tee`/`perl -i` continuam
+contando sempre, mesmo redirecionando pra lá.
 
 **Custo total das quinze rodadas: US$ 5,7168.** Tempo de parede total
 somado (sem contar o paralelismo e os reinícios pelo limite de sessão)
@@ -329,13 +393,25 @@ tarefa/cenário, não a bateria completa):**
   **C** como está, já que não houve nenhum uso de nas-mcp pra justificar
   o custo extra observado.
 
-## 8. Resultado (bateria completa)
+## 9. Resultado (bateria completa)
 
-*(preenchido depois da bateria completa, cujo tamanho depende da
-decisão tomada com a bateria reduzida (§6/§7) — com `bench/resumir`.
-Vazio até lá.)*
+*(preenchido depois das quarenta e cinco rodadas — com `bench/resumir`
+e `bench/avaliar-explicacoes.py 05`. Vazio até lá. Formato planejado:)*
 
-## 9. Integridade e rastreabilidade
+- por tarefa e cenário: média, mínimo e máximo de tokens no total,
+  custo, chamadas de ferramenta, tempo de parede e taxa de sucesso
+  (três rodadas cada);
+- totais por cenário (soma das cinco tarefas);
+- **B × A** e **C × A** contra os critérios do §6 (sucesso igual ou
+  maior; B no máximo +25%, C no máximo +10% em tokens totais);
+- uso das ferramentas do nas no cenário C (quais, quantas vezes —
+  como no §8, mas agora com dados reais de uso, não só zero);
+- edições pelo shell nos três cenários (a mesma heurística do §4,
+  revisada pra não confundir redirecionamento de inspeção com edição
+  de verdade — ver a ressalva do §8 sobre o falso-positivo da tarefa
+  04/C).
+
+## 10. Integridade e rastreabilidade
 
 *(quadro separado — o lado sem nas não tem o recurso equivalente,
 então não é uma comparação simétrica como a de tokens/custo/tempo;

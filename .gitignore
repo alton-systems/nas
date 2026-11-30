@@ -4,7 +4,10 @@
 
 # Resultados do benchmark (ADR 0006 §7) são gerados por bench/rodar.sh
 # — transcrições completas e JSONs, não versionados; bench/resumir lê
-# daqui pra montar docs/benchmark-fase3.md.
+# daqui pra montar docs/benchmark-fase3.md. resultados-reduzida/ é o
+# namespace separado da bateria reduzida exploratória (nunca a mesma
+# pasta da bateria completa, pra "rodada 1" nunca colidir).
 /bench/resultados/*/
+/bench/resultados-reduzida/*/
 
 __pycache__/

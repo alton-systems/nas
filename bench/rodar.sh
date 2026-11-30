@@ -203,6 +203,21 @@ DURATION=$((END_TS - START_TS))
 # mesmo conteúdo que `--output-format json` devolveria sozinho.
 tail -1 "$TRANSCRIPT" > "$RESULT_DIR/result.json"
 
+# Pra bateria completa (resumível): se a chamada falhou de verdade
+# (limite de sessão da conta, erro de API, ...), nem `result.json`
+# representa uma rodada válida — não roda `cargo test`/verificação (só
+# gastaria tempo num worktree que não teve chance de mudar nada de
+# útil) nem grava `meta.json` (o marcador de "rodada completa" que
+# bench/bateria-completa.sh usa pra decidir o que já foi feito e o que
+# falta — sem isto, uma rodada que falhou pareceria "pulável" na
+# próxima tentativa).
+IS_ERROR="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('is_error', False))" "$RESULT_DIR/result.json" 2>/dev/null || echo "true")"
+if [[ "$IS_ERROR" == "True" ]]; then
+    MOTIVO="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('result', '(sem detalhe)'))" "$RESULT_DIR/result.json" 2>/dev/null || echo "(não deu pra ler o motivo)")"
+    echo "FALHOU: tarefa $TAREFA, cenário $CENARIO, rodada $RODADA — $MOTIVO" >&2
+    exit 1
+fi
+
 python3 "$REPO_ROOT/bench/verificar.py" "$TAREFA" "$WORKTREE" "$DURATION" > "$RESULT_DIR/verification.json"
 
 cat <<EOF > "$RESULT_DIR/meta.json"
