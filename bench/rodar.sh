@@ -165,15 +165,15 @@ B)
     setup_nas_mcp
     (
         cd "$WORKTREE"
-        # ENABLE_TOOL_SEARCH=false: carrega o esquema das ferramentas
-        # mcp__nas__* já no início da sessão, em vez de o modelo
-        # precisar descobri-las com ToolSearch antes da primeira
-        # chamada (achado do ensaio — item 1c da revisão pós-
-        # benchmark; https://code.claude.com/docs/en/mcp.md, "Disabling
-        # Tool Search"). Só muda quando o esquema chega, não qual
-        # ferramenta é permitida — a política de --allowedTools abaixo
-        # continua a mesma.
-        ENABLE_TOOL_SEARCH=false claude -p "$(cat "$PROMPT_FILE")" \
+        # Sem ENABLE_TOOL_SEARCH=false (removida — checagem de validade,
+        # docs/benchmark-fase3.md §11: a variável carregava, de quebra,
+        # as ferramentas do próprio Claude Code que normalmente ficam
+        # deferidas, ~15.800 tokens por turno sem relação nenhuma com o
+        # nas — só ~1.900 do imposto medido eram de verdade as doze
+        # ferramentas do nas-mcp). ToolSearch fica ligado, configuração
+        # padrão — igual nos três cenários, exceto pelo que de fato
+        # define cada um (--allowedTools/--disallowedTools/--mcp-config).
+        claude -p "$(cat "$PROMPT_FILE")" \
             "${COMMON_ARGS[@]}" \
             --mcp-config "$MCP_CONFIG" \
             --disallowedTools "Read" "Edit" "Write" "MultiEdit" "NotebookEdit" \
@@ -186,8 +186,9 @@ C)
         cd "$WORKTREE"
         # Híbrido: nada desligado — Read/Edit/Write/MultiEdit do
         # Claude Code E as ferramentas mcp__nas__* disponíveis ao
-        # mesmo tempo, à escolha do próprio modelo.
-        ENABLE_TOOL_SEARCH=false claude -p "$(cat "$PROMPT_FILE")" \
+        # mesmo tempo, à escolha do próprio modelo. Mesma remoção do
+        # ENABLE_TOOL_SEARCH=false do cenário B, mesmo motivo.
+        claude -p "$(cat "$PROMPT_FILE")" \
             "${COMMON_ARGS[@]}" \
             --mcp-config "$MCP_CONFIG" \
             --permission-mode acceptEdits \
