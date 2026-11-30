@@ -677,11 +677,25 @@ fica como histórico; o §12 é a bateria de verdade, pra decisão.
 
 ### Checagem antes de rodar: diferença de tokens no 1º turno, A/B/C
 
-*(preenchida antes de qualquer rodada da nova bateria — uma sessão de
-um turno só por cenário, mesma pergunta do §11, "Responda apenas:
-OK", com a configuração de `bench/rodar.sh` já sem a 1c. Critério:
-parar e mostrar se a diferença entre os três passar de poucos
-milhares de tokens.)*
+Mesma pergunta do §11 ("Responda apenas: OK"), uma sessão de um turno
+só por cenário, com a configuração de `bench/rodar.sh` já sem a 1c
+(commit `f18e602`):
+
+| cenário | ferramentas no init | tok. total (1º turno) | diferença vs. A |
+|---|---|---|---|
+| A | 27 | 28 296 | — |
+| B | 35 | 26 542 | **-1 754** |
+| C | 39 | 28 437 | **+141** |
+
+As três diferenças ficam na casa das centenas/poucos milhares, não
+das dezenas de milhares que a configuração com `ENABLE_TOOL_SEARCH=false`
+produzia (§11: +17 685 em C) — dentro do esperado pra seguir com a
+bateria completa. B saiu até um pouco mais barato que A neste turno
+único (as ferramentas `Read`/`Edit`/`Write`/`MultiEdit` desligadas em
+B custam mais do esquema do que as doze do nas-mcp, deferidas e sem
+uso neste turno) — não é usado como previsão do resultado da bateria,
+só confirma que a configuração está dentro da faixa esperada antes de
+gastar nela.
 
 ### Resultado
 
