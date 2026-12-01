@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nas_editor::{Document, OpenError, RegionObject};
 use nas_history::{
@@ -145,6 +145,13 @@ struct ReviewSession {
     total_hunks: usize,
     accepted: usize,
     rejected: usize,
+    /// `mtime`/tamanho de `journal.jsonl` no momento em que os
+    /// trechos foram montados por último — revisão viva (dogfood da
+    /// revisão, achado 2): mesmo padrão barato de
+    /// `Document::check_external_change`, usado por
+    /// `App::check_review_live_update` pra saber se vale a pena
+    /// remontar os trechos sem precisar relê-los a cada tick.
+    journal_stat: (Option<SystemTime>, Option<u64>),
 }
 
 /// A lista selecionável de `Ctrl+t V` — mesma ideia de seleção da
@@ -1821,6 +1828,7 @@ impl App {
         let previous_active = self.active;
         self.active = buffer_index;
 
+        let journal_stat = journal_stat(&history_dir);
         self.review = Some(ReviewSession {
             from_checkpoint: checkpoint_id,
             started_at: nas_history::now_unix(),
@@ -1830,6 +1838,7 @@ impl App {
             total_hunks,
             accepted,
             rejected,
+            journal_stat,
         });
         self.modal.enter_review();
         self.status_message = None;
@@ -2052,14 +2061,42 @@ impl App {
     /// Recalcula a revisão aberta a partir do zero (mesmo
     /// checkpoint), depois de aceitar ou rejeitar um trecho — ADR
     /// 0008 §3: "a revisão recalcular os trechos". Preserva a mesma
-    /// sessão (início, contagens já persistidas em marcas).
+    /// sessão (início, contagens já persistidas em marcas); o cursor
+    /// volta ao topo, como já era (quem chama já mostra uma mensagem
+    /// de status dizendo o que aconteceu com o trecho sob o cursor,
+    /// então não há "lugar" a perder aqui).
     fn rebuild_review(&mut self) {
+        self.rebuild_review_inner(false);
+    }
+
+    /// `rebuild_review`, por dentro — `preserve_cursor` separa o
+    /// recálculo comum (aceitar/rejeitar, cursor sempre pro topo, sem
+    /// mudar o comportamento de antes desta etapa) do recálculo da
+    /// revisão viva (`check_review_live_update`, abaixo), onde perder
+    /// o lugar a cada novo trecho do agente seria pior que não
+    /// atualizar nada.
+    ///
+    /// Com `preserve_cursor`, tenta manter o cursor no mesmo trecho
+    /// de antes — por `hash` (estável entre reconstruções, ADR 0008
+    /// §5), ou, se ele sumiu, no trecho que ficou na mesma posição da
+    /// lista: como a lista é ordenada por arquivo e depois por
+    /// posição, remover um trecho empurra os seguintes um índice pra
+    /// trás, então o índice antigo já aponta pro "próximo mais
+    /// próximo".
+    fn rebuild_review_inner(&mut self, preserve_cursor: bool) {
         let Some(history_dir) = self.history_dir() else {
             return;
         };
         let Some(checkpoint_id) = self.review.as_ref().map(|s| s.from_checkpoint.clone()) else {
             return;
         };
+        let current_idx = self.current_review_hunk();
+        let current_hash = current_idx.and_then(|idx| {
+            self.review
+                .as_ref()
+                .map(|session| session.hunks[idx].hash.clone())
+        });
+
         let checkpoints = nas_history::list_checkpoints(&history_dir).unwrap_or_default();
         let Some(checkpoint) = checkpoints.iter().find(|c| c.id == checkpoint_id) else {
             return;
@@ -2083,9 +2120,66 @@ impl App {
         session.total_hunks = total_hunks;
         session.accepted = accepted;
         session.rejected = rejected;
+        session.journal_stat = journal_stat(&history_dir);
         let buffer_index = session.buffer_index;
         self.buffers[buffer_index].document.replace_all(&text);
-        self.buffers[buffer_index].document.set_cursor(0);
+
+        let restore_idx = preserve_cursor
+            .then(|| {
+                current_hash
+                    .and_then(|hash| session.hunks.iter().position(|h| h.hash == hash))
+                    .or(current_idx)
+            })
+            .flatten()
+            .filter(|_| !session.hunks.is_empty())
+            .map(|idx| idx.min(session.hunks.len() - 1));
+        let offset = match restore_idx {
+            Some(idx) => {
+                let line = session.hunks[idx].header_line;
+                self.buffers[buffer_index].document.line_start_offset(line)
+            }
+            None => 0,
+        };
+        self.buffers[buffer_index].document.set_cursor(offset);
+    }
+
+    /// Enquanto a revisão está aberta, confere se o histórico do
+    /// projeto mudou desde a última vez que os trechos foram montados
+    /// — revisão viva (dogfood da revisão, achado 2): sem isto, uma
+    /// sessão de `nas hook` rodando em paralelo (ADR 0009 §5) grava
+    /// novas entradas no journal sem que nada avise o `nas-term`, e a
+    /// revisão aberta fica presa no instante em que foi aberta até o
+    /// usuário fechar e abrir de novo. Mesmo padrão de
+    /// `check_external_changes`: `stat` barato (`journal_stat`) antes
+    /// de pagar o custo de remontar os trechos de verdade
+    /// (`rebuild_review_inner` relê todo arquivo rastreado). Só
+    /// chamada pela checagem periódica do laço principal, nunca no
+    /// meio do tratamento de uma tecla — então nunca interrompe um
+    /// aceitar/rejeitar em andamento (eles terminam, de um jeito ou
+    /// de outro, antes do próximo tick rodar).
+    pub fn check_review_live_update(&mut self) {
+        let Some(history_dir) = self.history_dir() else {
+            return;
+        };
+        let Some(session) = &self.review else {
+            return;
+        };
+        let stat = journal_stat(&history_dir);
+        if stat == session.journal_stat {
+            return;
+        }
+
+        let old_total = session.total_hunks;
+        self.rebuild_review_inner(true);
+
+        let Some(session) = &self.review else {
+            return;
+        };
+        let delta = session.total_hunks as i64 - old_total as i64;
+        if delta != 0 {
+            let sign = if delta > 0 { "+" } else { "" };
+            self.set_status_message(format!("revisão atualizada: {sign}{delta} trecho(s)"));
+        }
     }
 
     /// O trecho sob o cursor na revisão, se houver um.
@@ -2809,6 +2903,21 @@ fn review_reject_message(already_open: bool) -> &'static str {
         "Trecho rejeitado; arquivo com alterações não salvas."
     } else {
         "Trecho rejeitado e salvo."
+    }
+}
+
+/// `mtime`/tamanho de `journal.jsonl` pra este projeto — mesmo padrão
+/// de `Document::check_external_change` (`fs::metadata`, barato,
+/// compara antes de reler), usado por `App::check_review_live_update`
+/// pra saber se o histórico mudou desde a última vez que a revisão
+/// montou seus trechos. Qualquer edição que a revisão precisa
+/// perceber (do agente via `nas hook`, ou de `nas --mcp`) passa por
+/// `Journal::record`/`flush`, que sempre grava aqui — não precisa
+/// conferir `last_saves/` em separado.
+fn journal_stat(history_dir: &Path) -> (Option<SystemTime>, Option<u64>) {
+    match std::fs::metadata(nas_history::journal_path(history_dir)) {
+        Ok(metadata) => (metadata.modified().ok(), Some(metadata.len())),
+        Err(_) => (None, None),
     }
 }
 
@@ -5397,6 +5506,100 @@ mod tests {
             Some(nas_history::ReviewDecision::Accepted),
             "a marca de aceitar deveria ter persistido"
         );
+    }
+
+    /// Dogfood da revisão, achado 2: com a revisão aberta, uma segunda
+    /// sessão do agente — simulada aqui por um `Journal` próprio sobre
+    /// o mesmo `journal.jsonl`, exatamente como `nas hook` rodando num
+    /// processo separado faria (ADR 0009 §5) — grava uma edição de
+    /// outro arquivo. `check_review_live_update` (chamada pelo laço
+    /// principal, nunca no meio de uma tecla) precisa notar a mudança
+    /// pelo `stat` de `journal.jsonl`, remontar os trechos, manter o
+    /// cursor no trecho original (pelo hash) e avisar na barra de
+    /// status só porque a contagem mudou.
+    #[test]
+    fn revisao_viva_remonta_quando_o_journal_muda_por_fora() {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, project_dir.path(), state_home.path());
+
+        ai_checkpoint_and_disk(
+            &history_dir,
+            project_dir.path(),
+            "a.txt",
+            "linha original\n",
+            "linha editada pela ia\n",
+            "sessao-1",
+            100,
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.review.as_ref().unwrap().hunks.len(), 1);
+        let hash_a = app.review.as_ref().unwrap().hunks[0].hash.clone();
+        move_cursor_to_hunk(&mut app, 0);
+
+        // Nada mudou no journal ainda: não deveria remontar nem
+        // avisar nada.
+        app.check_review_live_update();
+        assert_eq!(app.review.as_ref().unwrap().hunks.len(), 1);
+        assert_eq!(app.status_message(), None);
+
+        // Uma segunda sessão do agente edita um segundo arquivo —
+        // outro processo, outro `Journal`, o mesmo `journal.jsonl`.
+        let path_b = project_dir.path().join("b.txt");
+        fs::write(&path_b, "novo arquivo da ia\n").unwrap();
+        nas_history::ensure_tracked(&history_dir, &path_b.to_string_lossy(), None)
+            .expect("rastrear b.txt");
+        {
+            let mut hook_journal = Journal::open(&history_dir).expect("abrir journal do hook");
+            hook_journal
+                .record(
+                    200,
+                    Author::Ai {
+                        agent: "claude-code".to_string(),
+                        session: "sessao-2".to_string(),
+                    },
+                    "hook-edit",
+                    path_b.to_string_lossy().into_owned(),
+                    0,
+                    0,
+                    "",
+                    "novo arquivo da ia\n",
+                )
+                .expect("registrar no journal do hook");
+            hook_journal.flush(200).expect("flush do journal do hook");
+        }
+
+        app.check_review_live_update();
+
+        let session = app
+            .review
+            .as_ref()
+            .expect("revisão deveria continuar aberta");
+        assert_eq!(
+            session.hunks.len(),
+            2,
+            "o trecho do novo arquivo deveria ter aparecido: {:?}",
+            session.hunks
+        );
+        assert!(
+            session.hunks.iter().any(|h| h.hash == hash_a),
+            "o trecho original deveria continuar lá, com o mesmo hash"
+        );
+        assert_eq!(
+            app.status_message(),
+            Some("revisão atualizada: +1 trecho(s)")
+        );
+
+        // O cursor deveria ter voltado pro mesmo trecho de antes (por
+        // hash), não pro topo do buffer.
+        let idx = app
+            .current_review_hunk()
+            .expect("cursor deveria estar sobre um trecho");
+        assert_eq!(app.review.as_ref().unwrap().hunks[idx].hash, hash_a);
     }
 
     #[test]

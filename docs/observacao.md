@@ -227,3 +227,33 @@ aberta.
 6. `Ctrl+t r` com o id do checkpoint "antes da sessão de claude-code"
    (visível em `Ctrl+t l`) deve desfazer o que o agente fez na
    sessão.
+7. Com a revisão ainda aberta (`Ctrl+t v`), peça para o agente editar
+   mais um arquivo (ou o mesmo, noutro trecho) sem fechá-la. Em
+   poucos segundos — o mesmo intervalo da checagem de mudança externa
+   — o novo trecho deve aparecer sozinho, com uma mensagem como
+   "revisão atualizada: +1 trecho(s)" na barra de status, sem perder
+   o trecho (nem a posição do cursor) em que você já estava.
+
+## Revisão viva
+
+Enquanto `Ctrl+t v`/`Ctrl+t V` está aberta, o `nas-term` confere
+periodicamente (mesmo laço e intervalo de `check_external_changes`,
+`main.rs::EXTERNAL_CHANGE_CHECK_INTERVAL`) se `journal.jsonl` mudou
+desde a última vez que os trechos foram montados — um `stat`, barato;
+só remonta de verdade se `mtime`/tamanho mudaram. Isso cobre o caso
+comum desta ADR: uma sessão do Claude Code (via `nas hook`, rodando
+num processo separado) continuar editando o projeto enquanto alguém
+revisa o que ela já fez. Sem isto, a revisão ficava presa no instante
+em que foi aberta — só um `Ctrl+t x`/`Ctrl+t v` de novo mostraria o
+trabalho mais recente.
+
+A remontagem preserva a posição do cursor pelo `hunk_hash` do trecho
+atual (ADR 0008 §5) — se ele ainda existir, o cursor continua ali,
+mesmo que o trecho tenha mudado de índice na lista; se ele sumiu
+(porque o histórico deixou de diferir naquele ponto), o cursor fica no
+trecho que ocupa a mesma posição na lista nova, uma aproximação
+razoável de "o próximo mais próximo". Decisões já marcadas (aceitar/
+rejeitar) continuam valendo — elas são persistidas por `hunk_hash`,
+não por posição. A checagem só acontece entre teclas (quando `poll`
+não recebeu nenhum evento a tempo), nunca no meio de aceitar/rejeitar
+um trecho.

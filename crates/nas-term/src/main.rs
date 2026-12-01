@@ -366,6 +366,7 @@ async fn run(terminal: &mut Terminal<Backend>, app: &mut App) -> io::Result<()> 
         // ver `EXTERNAL_CHANGE_CHECK_INTERVAL`.
         if !event::poll(EXTERNAL_CHANGE_CHECK_INTERVAL)? {
             app.check_external_changes();
+            app.check_review_live_update();
         } else {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
