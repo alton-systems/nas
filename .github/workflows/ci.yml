@@ -32,3 +32,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check (rust-version mínimo declarado em Cargo.toml)
         run: cargo check --workspace
+
+  # Licença de dependência — docs/decisions/0012-licenca-gpl.md.
+  # Só `check licenses` (não advisories/bans/sources, fora do escopo
+  # desta ADR): falha se uma dependência não estiver na lista
+  # permitida em deny.toml.
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses
