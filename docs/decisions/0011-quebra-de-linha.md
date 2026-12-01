@@ -38,28 +38,68 @@ quê: um diff não se beneficia disso.
 
 ### 2. O algoritmo de quebra (`nas-term::wrap`, puro)
 
-`wrap_line(texto_da_linha, largura) -> Vec<VisualSegment>` — função
-pura, só texto e largura, sem saber de `Document`:
+`wrap_line(texto_da_linha, largura, markdown) -> Vec<VisualSegment>` —
+função pura, só texto e largura, sem saber de `Document`:
 
 - **Limite de palavra** (o espaço `' '`, ASCII): quebra no espaço mais
   próximo do limite; uma palavra maior que a largura inteira quebra no
   caractere (greedy, grapheme por grapheme — nunca no meio de um
   grapheme largo).
-- **Indentação preservada**: os espaços/tabs do início da própria
-  linha lógica (listas e citações de Markdown) definem `indent_cols`,
-  reservado à esquerda em toda continuação — a largura *disponível*
-  pras continuações é `largura_da_tela - indent_cols`, nunca a
-  indentação é redesenhada como texto de verdade (ela já é texto
-  normal no primeiro segmento).
+- **Indentação preservada** (`leading_indent_cols`): a indentação da
+  própria linha lógica define `indent_cols`, reservado à esquerda em
+  toda continuação — a largura *disponível* pras continuações é
+  `largura_da_tela - indent_cols`, nunca a indentação é redesenhada
+  como texto de verdade (ela já é texto normal no primeiro segmento).
+  Dois casos, resolvidos por `markdown` (`wrap::is_markdown`, a
+  extensão `.md`/`.markdown` do próprio documento — nunca `.txt`, que
+  também liga a quebra mas não ganha isto):
+  - **Fora de Markdown**: só a largura dos espaços/tabs do início da
+    linha (como antes desta revisão).
+  - **Em Markdown** (`markdown_hanging_prefix_cols`): a indentação já
+    existente, mais a largura de um marcador de lista (`- `/`* `/
+    `+ `/`1. `/`1) `) e/ou de citação (`> `, aninhada — `> > ` — e
+    podendo ter uma lista dentro, `> - `) reconhecido logo depois
+    dela — a continuação alinha com o **texto** depois do marcador,
+    que nunca é repetido numa continuação (só a largura dele conta
+    como recuo). Uma linha sem nenhum dos dois cai no mesmo caso de
+    fora do Markdown.
+  Os dois casos travam `indent_cols` bem abaixo da largura
+  (`width.saturating_sub(1)`), pra sempre sobrar pelo menos 1 coluna
+  de conteúdo, mesmo com um marcador maior que a própria tela.
 - **Largura = largura da janela menos a margem**: `nas-term` já
   calcula isso pra régua (`gutter_width`) e passa o resto pra
   `wrap_line` — recalculado a cada frame (`ui::draw`), então
   redimensionar o terminal já quebra diferente no próximo desenho, sem
   nenhum código extra.
 - Cada `VisualSegment` é `start_char..end_char` (caracteres, relativos
-  ao início da linha lógica) — contíguos entre segmentos consecutivos
-  da mesma linha (`segments[i].end_char == segments[i+1].start_char`),
-  nunca uma lacuna: todo caractere pertence a exatamente um segmento.
+  ao início da linha lógica). Os segmentos de uma linha são
+  **contíguos** (`segments[i].end_char == segments[i+1].start_char`)
+  **exceto** quando um espaço é descartado por não caber (§2.1,
+  abaixo) — a única lacuna que `wrap_line` produz de propósito.
+
+#### 2.1. O espaço descartado na quebra
+
+Quando o espaço que quebraria a linha não cabe mais na tela (a palavra
+anterior já encheu a largura exatamente), ele é **descartado**: não
+sobra como último caractere do primeiro segmento (ficaria visualmente
+fora da tela) nem vira o primeiro caractere da continuação (uma
+continuação nunca deveria começar com espaço). O segmento anterior
+termina antes dele; o seguinte começa depois — o próprio caractere do
+espaço fica numa lacuna entre os dois, a única posição de uma linha
+lógica que não pertence a nenhum segmento visual.
+
+**Decisão**: um cursor sentado exatamente nessa posição aparece no
+**início da próxima linha visual** (a outra opção — fim da anterior —
+ficaria numa coluna só visível se a tela fosse uma coluna mais larga,
+contradizendo o próprio motivo de ter quebrado ali). Mecanismo, sem
+nenhum caso especial dedicado: `wrap::segment_index_for_char` já
+resolve essa posição pro segmento seguinte (`local_char < s.end_char`
+já vale pra ele, mesmo com `local_char` menor que `s.start_char`
+também); `Document::visual_width_between(from, to)`, chamada com
+`from` (início do segmento seguinte) maior que `to` (a posição real,
+mais atrás), devolve `0` em vez de um resultado sem sentido — é o que
+posiciona o cursor bem no início dele. Os dois comportamentos são
+documentados nessas funções como contrato, não um acidente.
 
 Medida de largura (`grapheme_width`, dentro de `nas-term::wrap`) é
 **cópia deliberada** de `helix_core::graphemes::grapheme_width`
@@ -183,10 +223,11 @@ unificando o código de desenho.
 - `nas-keys` ganha `Action::ToggleWrap` (`toggle-wrap`, `M-w` em
   `[insert]`/`[visual]`).
 - Novo módulo `nas-term::wrap` (`VisualSegment`, `wrap_line`,
-  `ScrollAnchor`, `VisualRow`, `forward_rows`, `backward_anchor`,
-  `anchor_start_offset`, `segment_index_for_char`, `screen_column`/
-  `local_column`) — novas dependências `unicode-segmentation` e
-  `unicode-width` (esta travada em `=0.1.12`) em `nas-term`.
+  `is_markdown`, `ScrollAnchor`, `VisualRow`, `forward_rows`,
+  `backward_anchor`, `anchor_start_offset`, `segment_index_for_char`,
+  `screen_column`/`local_column`) — novas dependências
+  `unicode-segmentation` e `unicode-width` (esta travada em
+  `=0.1.12`) em `nas-term`.
 - `nas_editor::Document` ganha dois acessores genéricos de
   layout —`visual_width_between`/`char_offset_for_visual_column`
   (generalizam o que `move_up`/`move_down` já faziam só pra uma linha
