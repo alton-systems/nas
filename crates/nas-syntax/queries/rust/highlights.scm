@@ -5,6 +5,15 @@
 ; na cor normal do texto), então as centenas de padrões de função,
 ; variável, construtor etc. que o arquivo oficial tem não têm pra onde
 ; apontar aqui — adicioná-los seria destaque que o tema nunca usa.
+;
+; Escrita do zero pra este crate, nunca uma cópia do arquivo acima —
+; mas os nomes de nó/token abaixo (ex. `integer_literal`,
+; `boolean_literal`, a lista de palavras-chave) foram conferidos
+; contra ele pra garantir que correspondem à gramática embutida.
+; Esse arquivo de referência vem do pacote `tree-sitter-rust` 0.24.2
+; (https://crates.io/crates/tree-sitter-rust), licenciado MIT
+; (Copyright (c) 2017 Maxim Sokolov) — a mesma gramática que este
+; crate já embute (ver `src/rust.rs`).
 
 (line_comment) @comment
 (block_comment) @comment

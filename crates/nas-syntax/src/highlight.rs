@@ -502,4 +502,95 @@ mod tests {
             "destaque incremental de uma tecla levou {elapsed:?} — deveria ser imperceptível"
         );
     }
+
+    /// Gerador determinístico (xorshift32, sem a crate `rand` — o
+    /// projeto não a usa em nenhum outro lugar) pra uma seed fixa,
+    /// como a revisão do PR #47 pediu pro teste abaixo.
+    struct Xorshift32(u32);
+
+    impl Xorshift32 {
+        fn next_u32(&mut self) -> u32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.0 = x;
+            x
+        }
+
+        /// Um número em `0..n` (`0` se `n` for `0`).
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 {
+                0
+            } else {
+                (self.next_u32() as usize) % n
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_e_identico_a_um_parse_do_zero_apos_cada_edicao_de_uma_sequencia_aleatoria() {
+        // Revisão do PR #47, item 3: a cada passo de uma sequência de
+        // edições aleatórias (seed fixa), o destaque incremental
+        // precisa ficar idêntico ao de um `Highlighter` novo sobre o
+        // mesmo texto — nunca só "parece certo".
+        const INSERTABLE: &[char] = &[
+            'a', 'b', 'c', '1', '2', ' ', '\n', '"', '/', '(', ')', '{', '}', ';', '_',
+        ];
+        let path = PathBuf::from("a.rs");
+        let mut rng = Xorshift32(0xC0FFEE);
+        let mut source = String::from("fn main() {\n    let x = 1;\n}\n");
+        let mut highlighter = Highlighter::new(Some(&path), true, &source);
+
+        for step in 0..200 {
+            let char_len = source.chars().count();
+            let from = rng.below(char_len + 1);
+            let remove = rng.below((char_len - from).min(4) + 1);
+            let to = from + remove;
+            let removed: String = source.chars().skip(from).take(remove).collect();
+            let inserted: String = (0..rng.below(4))
+                .map(|_| INSERTABLE[rng.below(INSERTABLE.len())])
+                .collect();
+
+            let byte_of_char = |text: &str, idx: usize| {
+                text.char_indices()
+                    .nth(idx)
+                    .map(|(byte, _)| byte)
+                    .unwrap_or(text.len())
+            };
+            let start_byte = byte_of_char(&source, from) as u32;
+            let to_byte = byte_of_char(&source, to);
+            let prefix = &source[..start_byte as usize];
+            let row = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+            let col = match prefix.rfind('\n') {
+                Some(newline_byte) => (start_byte as usize - newline_byte - 1) as u32,
+                None => start_byte,
+            };
+
+            let mut new_source = String::with_capacity(source.len());
+            new_source.push_str(&source[..start_byte as usize]);
+            new_source.push_str(&inserted);
+            new_source.push_str(&source[to_byte..]);
+
+            highlighter.apply_edit(
+                &Edit {
+                    start_byte,
+                    start_point: (row, col),
+                    removed: &removed,
+                    inserted: &inserted,
+                },
+                &new_source,
+            );
+            source = new_source;
+
+            let incremental = highlighter.highlights(&source, 0..source.len() as u32);
+            let fresh = Highlighter::new(Some(&path), true, &source)
+                .highlights(&source, 0..source.len() as u32);
+            assert_eq!(
+                incremental, fresh,
+                "passo {step}: destaque incremental divergiu de um parse do zero — \
+                 texto atual: {source:?}"
+            );
+        }
+    }
 }
