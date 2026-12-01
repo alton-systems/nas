@@ -1703,9 +1703,10 @@ impl App {
                     .rev()
                     .map(|e| {
                         format!(
-                            "{}  {}  {}  [{}, {})",
+                            "{}  {} [{}]  {}  [{}, {})",
                             format_timestamp(e.ts_start),
                             format_author(&e.author),
+                            format_evidence(e.evidence),
                             e.command,
                             e.from,
                             e.to
@@ -2666,19 +2667,34 @@ pub(crate) fn format_author(author: &Author) -> String {
     }
 }
 
+/// O nível de certeza, por extenso — docs/decisions/0009 §4: ao lado
+/// do autor na revisão e em `Ctrl+t a`, não só "quem", mas "com que
+/// certeza".
+fn format_evidence(evidence: nas_history::Evidence) -> &'static str {
+    match evidence {
+        nas_history::Evidence::Confirmed => "confirmada",
+        nas_history::Evidence::Unknown => "desconhecida",
+    }
+}
+
 /// A autoria de um cabeçalho de trecho, na revisão — "autoria
 /// desconhecida" sem nenhum autor, o nome de um autor só (com a
 /// sessão, se for a IA — ADR 0008 §2: "IA (claude-code, sessão
-/// a1b2)"), ou "misto (A + B)" com mais de um.
+/// a1b2)"), com o nível de certeza da evidência ao lado (ADR 0009
+/// §4), ou "misto (A + B)" com mais de um.
 fn format_hunk_authors(authors: &[Author]) -> String {
     if authors.is_empty() {
         return "autoria desconhecida".to_string();
     }
     let parts: Vec<String> = authors
         .iter()
-        .map(|author| match author {
-            Author::Ai { agent, session } => format!("IA ({agent}, sessão {session})"),
-            other => format_author(other),
+        .map(|author| {
+            let name = match author {
+                Author::Ai { agent, session } => format!("IA ({agent}, sessão {session})"),
+                other => format_author(other),
+            };
+            let evidence = format_evidence(nas_history::Evidence::for_author(author));
+            format!("{name} [{evidence}]")
         })
         .collect();
     if parts.len() == 1 {
@@ -2923,6 +2939,7 @@ fn expand_path(input: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use nas_editor::Document;
     use ratatui::crossterm::event::KeyEvent;
     use std::fs;
@@ -4316,6 +4333,86 @@ mod tests {
                 .any(|f| f.path == path_d.to_str().unwrap()),
             "a edição do usuário em d.txt deveria estar recuperável no checkpoint \"antes de restaurar\": {:?}",
             antes_de_restaurar.files
+        );
+    }
+
+    /// `nas hook post-tool-use` (docs/decisions/0009 §5) grava uma
+    /// edição confirmada do mesmo jeito que uma sessão de `nas --mcp`
+    /// já gravava antes dele existir: uma entrada de journal com
+    /// `Author::Ai` e `nas_history::record_last_save` com o hash do
+    /// conteúdo novo (issue #28) — reproduzido aqui direto (sem subir
+    /// o processo de verdade, que um teste de unidade de `App` não
+    /// consegue chamar: `CARGO_BIN_EXE_nas` só existe pra testes de
+    /// integração). Um `nas-term` com o arquivo aberto, detectando a
+    /// mesma mudança no disco por fora, não deveria journalar de novo
+    /// como `Author::External` — exatamente o mecanismo que
+    /// `matches_last_known_save` (usado por `journal_record_external`)
+    /// já testa pra `nas --mcp`, agora provado pro gatilho do hook.
+    #[test]
+    fn o_nas_term_nao_duplicaria_uma_edicao_ja_registrada_pelo_hook() {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+        let path = project_dir.path().join("a.txt");
+        fs::write(&path, "original").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, project_dir.path(), state_home.path());
+
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // O que `nas hook post-tool-use` faria, pareado com um
+        // `pre-tool-use` (confirmada, ADR 0009 §4/§5).
+        let hook_author = Author::Ai {
+            agent: "claude-code".to_string(),
+            session: "sessao-hook".to_string(),
+        };
+        let file_key = path.to_string_lossy().into_owned();
+        fs::write(&path, "editado pelo hook").unwrap();
+        {
+            let mut journal = Journal::open(&history_dir).expect("abrir journal");
+            journal
+                .record(
+                    nas_history::now_unix(),
+                    hook_author.clone(),
+                    "hook-edit",
+                    file_key.clone(),
+                    0,
+                    "original".chars().count(),
+                    "original",
+                    "editado pelo hook",
+                )
+                .unwrap();
+            journal.flush(nas_history::now_unix()).unwrap();
+        }
+        nas_history::record_last_save(
+            &history_dir,
+            &file_key,
+            b"editado pelo hook",
+            hook_author.clone(),
+        )
+        .unwrap();
+
+        // `nas-term` percebe a.txt mudado por fora (ainda aberto como
+        // buffer) — sem o fix da issue #28, isto journalaria de novo
+        // como `Author::External`.
+        app.check_external_changes();
+
+        let entries = nas_history::file_history(&history_dir, &file_key).expect("ler histórico");
+        let ai_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| matches!(e.author, Author::Ai { .. }))
+            .collect();
+        assert_eq!(
+            ai_entries.len(),
+            1,
+            "a edição do hook não deveria aparecer duplicada: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e.author == Author::External),
+            "nao deveria ter journalado de novo como External: {entries:?}"
         );
     }
 
