@@ -171,6 +171,14 @@ pub struct Document {
     /// chamado de propósito depois do aviso). Enquanto `true`, quem
     /// chama (`nas-term`) não deve salvar por cima sem perguntar.
     external_change_pending: bool,
+    /// O último [`TextChange`] que passou por `apply()`/`undo()`,
+    /// ainda não consumido — `take_pending_change` o devolve e
+    /// limpa. Existe pra quem destaca sintaxe (`nas-term`, sobre
+    /// `nas_syntax::Highlighter`) saber exatamente o que uma edição
+    /// confirmada mudou, sem ter que diferenciar o texto inteiro
+    /// antes/depois a cada tecla — ver
+    /// docs/decisions/0010-destaque-de-sintaxe.md.
+    pending_change: Option<TextChange>,
 }
 
 impl Document {
@@ -188,6 +196,7 @@ impl Document {
             disk_len: None,
             disk_snapshot: None,
             external_change_pending: false,
+            pending_change: None,
         }
     }
 
@@ -230,6 +239,7 @@ impl Document {
             disk_len,
             disk_snapshot,
             external_change_pending: false,
+            pending_change: None,
         })
     }
 
@@ -365,6 +375,40 @@ impl Document {
     /// memória, salvos ou não").
     pub fn full_text(&self) -> String {
         self.rope.to_string()
+    }
+
+    /// O último [`TextChange`] confirmado (por `apply()`/`undo()`)
+    /// ainda não consumido — `None` se nada mudou desde a última
+    /// chamada. Pensado pra `nas-term` manter um
+    /// `nas_syntax::Highlighter` por buffer em sincronia a cada
+    /// edição, sem reanalisar o arquivo inteiro — ver
+    /// docs/decisions/0010-destaque-de-sintaxe.md.
+    pub fn take_pending_change(&mut self) -> Option<TextChange> {
+        self.pending_change.take()
+    }
+
+    /// O deslocamento em bytes do caractere `idx` — `nas_editor`
+    /// trabalha em caracteres (igual ao resto deste módulo), mas
+    /// quem destaca sintaxe (Tree-sitter) precisa de bytes.
+    pub fn char_to_byte(&self, idx: usize) -> usize {
+        self.rope.char_to_byte(idx)
+    }
+
+    /// A linha (0-indexada) que contém o caractere `idx`.
+    pub fn char_to_line(&self, idx: usize) -> usize {
+        self.rope.char_to_line(idx)
+    }
+
+    /// O deslocamento em bytes do início da linha `idx` (0-indexada).
+    pub fn line_to_byte(&self, idx: usize) -> usize {
+        self.rope.line_to_byte(idx)
+    }
+
+    /// O tamanho do buffer em bytes — o fim do intervalo que cobre o
+    /// arquivo inteiro (`len_lines`/`full_text` são o equivalente em
+    /// linhas/caracteres).
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
     }
 
     /// Texto da linha `idx` (0-indexada), sem o terminador de linha.
@@ -782,6 +826,7 @@ impl Document {
     }
 
     fn apply(&mut self, transaction: Transaction, original: history::State) {
+        self.pending_change = Some(describe_transaction(&original.doc, &transaction));
         transaction.apply(&mut self.rope);
         self.history.commit_revision(&transaction, &original);
         self.modified = true;
@@ -851,6 +896,7 @@ impl Document {
     pub fn undo(&mut self) -> Option<TextChange> {
         let inversion = self.history.undo()?;
         let change = describe_transaction(&self.rope, inversion);
+        self.pending_change = Some(change.clone());
         inversion.apply(&mut self.rope);
         self.cursor = self.cursor.min(self.rope.len_chars());
         self.modified = true;
@@ -988,6 +1034,48 @@ mod tests {
             doc.insert_char(ch);
         }
         assert_eq!(doc.full_text(), "ola\nmundo");
+    }
+
+    #[test]
+    fn pending_change_reflete_cada_edicao_e_e_consumido_uma_vez() {
+        let mut doc = Document::empty();
+        assert!(doc.take_pending_change().is_none());
+
+        doc.insert_char('a');
+        let change = doc
+            .take_pending_change()
+            .expect("insert_char deveria gerar uma mudança");
+        assert_eq!((change.from, change.to), (0, 0));
+        assert_eq!(change.inserted, "a");
+        // consumida — não aparece de novo sem outra edição.
+        assert!(doc.take_pending_change().is_none());
+
+        doc.delete_backward();
+        let change = doc
+            .take_pending_change()
+            .expect("delete_backward deveria gerar uma mudança");
+        assert_eq!(change.removed, "a");
+
+        doc.undo();
+        assert!(
+            doc.take_pending_change().is_some(),
+            "undo também deveria deixar uma mudança pendente"
+        );
+    }
+
+    #[test]
+    fn char_to_byte_e_line_to_byte_contam_bytes_nao_caracteres() {
+        let mut doc = Document::empty();
+        for ch in "á\nb".chars() {
+            doc.insert_char(ch);
+        }
+        // "á" ocupa 2 bytes em UTF-8; "\n" é o 3º caractere (índice 2
+        // em `char_to_byte`), no byte 3.
+        assert_eq!(doc.char_to_byte(0), 0);
+        assert_eq!(doc.char_to_byte(2), 3);
+        assert_eq!(doc.char_to_line(2), 1);
+        assert_eq!(doc.line_to_byte(1), 3);
+        assert_eq!(doc.len_bytes(), "á\nb".len());
     }
 
     #[test]
