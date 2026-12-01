@@ -495,14 +495,133 @@ fn record_diff(
         .map_err(|e| e.to_string())
 }
 
-/// A faixa mínima que mudou entre `before` e `after`: corta o maior
-/// prefixo e o maior sufixo comuns (em caracteres) dos dois lados e
-/// devolve `(from, to, removido, inserido)` só do miolo que sobrou —
-/// `from`/`to` contam posições de caractere em `before`, a mesma
-/// convenção de `nas_editor::TextChange`/`Journal::record` pra toda
-/// edição do usuário (ADR 0005 §1). Reconstruir `after` a partir disto
-/// é sempre: `before[..from] + inserido + before[to..]`.
+/// A faixa mínima que mudou entre `before` e `after`, cortando só em
+/// limites de linha — revisão do PR "revisao-dogfood": cortar por
+/// **caractere** (a versão anterior desta função) é enganoso quando
+/// duas linhas diferentes começam com o mesmo texto. Exemplo real
+/// (observado no PR #44): duas linhas são removidas por inteiro, e a
+/// linha seguinte (que fica) começa com a mesma indentação + `let `
+/// que a primeira linha removida. Comparando `before`/`after` char a
+/// char desde o início, o prefixo comum "engana" e avança até o meio
+/// da primeira linha removida (onde o texto das duas linhas
+/// finalmente diverge), em vez de parar no início dela — o `from`
+/// gravado cai dentro da linha, não na borda real da remoção. Um
+/// trecho da revisão que é "só remoção" vira um ponto bem no início
+/// da linha removida (`nas_history::review::ranges_intersect`); como
+/// esse ponto fica **antes** do `from` inflado, `attribute_hunk` não
+/// encontra nenhuma entrada do journal cobrindo-o, e o trecho aparece
+/// como "autoria desconhecida" mesmo com a edição confirmada do
+/// agente.
+///
+/// A correção: o prefixo/sufixo comum só pode crescer em **linhas
+/// inteiras** iguais (comparando `before_lines[i]` com
+/// `after_lines[i]`, do início e do fim) — nunca parar no meio de uma
+/// linha por coincidência de texto com outra linha. Dentro do miolo
+/// que sobra, se der pra identificar sem ambiguidade uma única linha
+/// que mudou dos dois lados (`before`/`after` têm exatamente uma
+/// linha no meio cada), ainda vale refinar por caractere dentro
+/// *dela* — é o caso comum de uma edição pontual numa única linha
+/// (ex.: `"v1"` -> `"v1-ai"`), onde não há outra linha pra confundir o
+/// corte. `from`/`to` continuam contando posições de caractere em
+/// `before`, a mesma convenção de `nas_editor::TextChange`/
+/// `Journal::record` pra toda edição do usuário (ADR 0005 §1).
+/// Reconstruir `after` a partir disto é sempre:
+/// `before[..from] + inserido + before[to..]`.
 fn trim_common_range(before: &str, after: &str) -> (usize, usize, String, String) {
+    let before_chars: Vec<char> = before.chars().collect();
+    let after_chars: Vec<char> = after.chars().collect();
+
+    let before_lines = line_ranges(&before_chars);
+    let after_lines = line_ranges(&after_chars);
+
+    let max_common_lines = before_lines.len().min(after_lines.len());
+    let mut prefix_lines = 0;
+    while prefix_lines < max_common_lines
+        && before_chars[before_lines[prefix_lines].0..before_lines[prefix_lines].1]
+            == after_chars[after_lines[prefix_lines].0..after_lines[prefix_lines].1]
+    {
+        prefix_lines += 1;
+    }
+
+    let max_suffix_lines = max_common_lines - prefix_lines;
+    let mut suffix_lines = 0;
+    while suffix_lines < max_suffix_lines {
+        let b = before_lines[before_lines.len() - 1 - suffix_lines];
+        let a = after_lines[after_lines.len() - 1 - suffix_lines];
+        if before_chars[b.0..b.1] == after_chars[a.0..a.1] {
+            suffix_lines += 1;
+        } else {
+            break;
+        }
+    }
+
+    let from = if prefix_lines < before_lines.len() {
+        before_lines[prefix_lines].0
+    } else {
+        before_chars.len()
+    };
+    let to = if suffix_lines > 0 {
+        before_lines[before_lines.len() - suffix_lines].0
+    } else {
+        before_chars.len()
+    };
+    let after_from = if prefix_lines < after_lines.len() {
+        after_lines[prefix_lines].0
+    } else {
+        after_chars.len()
+    };
+    let after_to = if suffix_lines > 0 {
+        after_lines[after_lines.len() - suffix_lines].0
+    } else {
+        after_chars.len()
+    };
+
+    let removed: String = before_chars[from..to].iter().collect();
+    let inserted: String = after_chars[after_from..after_to].iter().collect();
+
+    let before_mid_lines = before_lines.len() - prefix_lines - suffix_lines;
+    let after_mid_lines = after_lines.len() - prefix_lines - suffix_lines;
+    if before_mid_lines == 1 && after_mid_lines == 1 {
+        // Exatamente uma linha muda dos dois lados — sem ambiguidade
+        // de outra linha por perto, então refinar por caractere
+        // dentro dela só aumenta a precisão (nunca reintroduz o bug).
+        let (rel_from, rel_to, refined_removed, refined_inserted) =
+            trim_common_range_within_line(&removed, &inserted);
+        return (
+            from + rel_from,
+            from + rel_to,
+            refined_removed,
+            refined_inserted,
+        );
+    }
+
+    (from, to, removed, inserted)
+}
+
+/// Os limites `(start, end)` de cada linha de `chars`, em posições de
+/// caractere — `end` inclui o `\n` final da linha, exceto na última
+/// linha se o texto não terminar com um (igual a `str::split_inclusive`,
+/// mas em índices de caractere já contados, não em sub-slices). Texto
+/// vazio devolve nenhuma linha.
+fn line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            ranges.push((start, i + 1));
+            start = i + 1;
+        }
+    }
+    if start < chars.len() {
+        ranges.push((start, chars.len()));
+    }
+    ranges
+}
+
+/// O corte por caractere original — usado só dentro do miolo de uma
+/// única linha (ver [`trim_common_range`]), onde não há outra linha
+/// por perto que possa coincidir no prefixo/sufixo por acidente.
+fn trim_common_range_within_line(before: &str, after: &str) -> (usize, usize, String, String) {
     let before: Vec<char> = before.chars().collect();
     let after: Vec<char> = after.chars().collect();
 
@@ -619,5 +738,45 @@ mod tests {
         assert_eq!(inserted, "nov");
         assert_eq!(from, to - removed.chars().count());
         assert_reconstructs("café 🦀 velho", "café 🦀 novo");
+    }
+
+    /// Teste de regressão do bug "autoria desconhecida em trecho só
+    /// de remoção" (dogfood da revisão, PR #44): duas linhas
+    /// removidas, seguidas (depois de uma linha que não muda, só pra
+    /// separar os dois trechos da revisão) de uma linha alterada que
+    /// começa com o mesmo texto ("    let ") de uma das linhas
+    /// removidas. O corte por caractere antigo avançava o prefixo
+    /// comum até o meio da primeira linha removida; `from` precisa
+    /// cair exatamente no início dela — a borda real da remoção, não
+    /// um ponto arbitrário no meio do texto.
+    #[test]
+    fn remocao_de_linhas_nao_corta_no_meio_por_coincidencia_de_prefixo() {
+        let before = "contexto\n\
+                       \x20\x20\x20\x20let expected_value = compute();\n\
+                       \x20\x20\x20\x20let outro = outro_valor();\n\
+                       \x20\x20\x20\x20let meio_sem_mudanca = 1;\n\
+                       \x20\x20\x20\x20let path_confere = check_path();\n\
+                       fim\n";
+        let after = "contexto\n\
+                      \x20\x20\x20\x20let meio_sem_mudanca = 1;\n\
+                      \x20\x20\x20\x20let path_valido = check_path_novo();\n\
+                      fim\n";
+        let (from, to, removed, inserted) = trim_common_range(before, after);
+
+        let start_of_removed_line = before.find("    let expected_value").unwrap();
+        assert_eq!(
+            from, start_of_removed_line,
+            "from deveria cair no início da primeira linha removida, não no meio dela"
+        );
+        assert!(
+            removed.starts_with("    let expected_value"),
+            "removed deveria começar na linha inteira, não no meio: {removed:?}"
+        );
+        assert_eq!(to, before.len() - "fim\n".len());
+        assert_eq!(
+            inserted,
+            "    let meio_sem_mudanca = 1;\n    let path_valido = check_path_novo();\n"
+        );
+        assert_reconstructs(before, after);
     }
 }

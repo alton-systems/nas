@@ -266,6 +266,105 @@ fn edicao_do_usuario_entre_duas_edicoes_do_agente_fica_com_o_usuario_ou_desconhe
     assert_eq!(entries[2].inserted, "2-ai");
 }
 
+/// Teste de regressão do dogfood da revisão (achado 1, visto no PR
+/// #44): o agente remove duas linhas e altera uma terceira que
+/// começa com o mesmo texto de uma das removidas — um caso real de
+/// `hooks_install.rs:217`, reduzido. Antes da correção de
+/// `trim_common_range` (cortar só em limites de linha), a entrada do
+/// journal gravava um `from` no meio da primeira linha removida; os
+/// dois trechos que a revisão mostraria pra esta edição (a remoção
+/// pura das duas linhas, e a linha alterada) caíam fora da entrada e
+/// apareciam como "autoria desconhecida". Monta os mesmos dois
+/// trechos que `App::gather_review_hunks` montaria
+/// (`nas_history::text_hunks` + `nas_history::attribute_hunk`) e
+/// confere que os dois saem atribuídos ao agente, confirmados.
+#[test]
+fn remocao_de_linhas_e_alteracao_com_mesmo_prefixo_saem_como_ia_confirmada_na_revisao() {
+    let project_dir = tempfile::tempdir().expect("diretório temporário");
+    let state_home = tempfile::tempdir().expect("diretório temporário");
+    let history_dir = history_dir_for(project_dir.path(), state_home.path());
+    let file_name = "hooks_install.rs";
+    let file = canonical_file(project_dir.path(), file_name);
+
+    let before = "contexto\n\
+                   \x20\x20\x20\x20let expected_value = compute();\n\
+                   \x20\x20\x20\x20let outro = outro_valor();\n\
+                   \x20\x20\x20\x20let meio_sem_mudanca = 1;\n\
+                   \x20\x20\x20\x20let path_confere = check_path();\n\
+                   fim\n";
+    let after = "contexto\n\
+                  \x20\x20\x20\x20let meio_sem_mudanca = 1;\n\
+                  \x20\x20\x20\x20let path_valido = check_path_novo();\n\
+                  fim\n";
+
+    std::fs::write(project_dir.path().join(file_name), before).unwrap();
+    let payload = tool_use_payload(project_dir.path(), "Edit", "t1", file_name);
+    assert!(
+        run_hook(
+            "pre-tool-use",
+            project_dir.path(),
+            state_home.path(),
+            &payload
+        )
+        .status
+        .success()
+    );
+    std::fs::write(project_dir.path().join(file_name), after).unwrap();
+    assert!(
+        run_hook(
+            "post-tool-use",
+            project_dir.path(),
+            state_home.path(),
+            &payload
+        )
+        .status
+        .success()
+    );
+
+    let entries = nas_history::file_history(&history_dir, &file).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].author, ai("s1"));
+    assert_eq!(entries[0].evidence, Evidence::Confirmed);
+
+    // Os mesmos dois trechos que `App::gather_review_hunks` montaria
+    // pra esta edição: um de remoção pura (as duas primeiras linhas),
+    // outro de uma linha alterada (separados pela linha sem mudança,
+    // que não aparece num trecho).
+    let hunks = nas_history::text_hunks(before, after);
+    assert_eq!(hunks.len(), 2, "{hunks:?}");
+    assert!(
+        hunks[0].new_text.is_empty(),
+        "primeiro trecho deveria ser a remoção pura das duas linhas: {hunks:?}"
+    );
+    assert!(
+        !hunks[1].old_text.is_empty() && !hunks[1].new_text.is_empty(),
+        "segundo trecho deveria ser a linha alterada, não removida nem inserida: {hunks:?}"
+    );
+
+    for hunk in &hunks {
+        let range_start = char_offset_of_line(after, hunk.new_start_line);
+        let range_end = range_start + hunk.new_text.chars().count();
+        let authors =
+            nas_history::attribute_hunk(&history_dir, &file, 0, (range_start, range_end)).unwrap();
+        assert_eq!(
+            authors,
+            vec![ai("s1")],
+            "trecho {hunk:?} deveria sair como IA confirmada, não desconhecida/mista"
+        );
+    }
+}
+
+/// O deslocamento (em caracteres) do início da linha `line`
+/// (1-indexada) dentro de `text` — mesmo cálculo de
+/// `app::char_offset_of_line`, usado pra montar os trechos da
+/// revisão.
+fn char_offset_of_line(text: &str, line: usize) -> usize {
+    text.split_inclusive('\n')
+        .take(line.saturating_sub(1))
+        .map(|l| l.chars().count())
+        .sum()
+}
+
 #[test]
 fn post_sem_pre_gera_desconhecida() {
     let project_dir = tempfile::tempdir().expect("diretório temporário");
