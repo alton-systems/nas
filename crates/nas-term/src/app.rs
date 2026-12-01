@@ -52,14 +52,30 @@ const MESSAGE_HISTORY_LIMIT: usize = 1000;
 /// já são do próprio `Document`.
 pub struct Buffer {
     pub document: Document,
-    pub scroll_top: usize,
+    /// Âncora de rolagem vertical — linha lógica mais quantos
+    /// segmentos visuais dela já rolaram pra fora
+    /// (docs/decisions/0011-quebra-de-linha.md §5). `sub` é sempre
+    /// `0` sem quebra ligada.
+    pub scroll: crate::wrap::ScrollAnchor,
+    /// Rolagem horizontal (em colunas visuais) — só usada sem
+    /// quebra; com a quebra ligada, nunca precisa rolar pro lado
+    /// (item 5 do roadmap da etapa 0011), e fica travada em `0`.
     pub scroll_left: usize,
     /// `true` só para o buffer sintético da revisão
     /// (docs/decisions/0008-modo-de-revisao.md §2) — nunca lido nem
     /// escrito em disco. Bloqueia `Ctrl+s`/`Ctrl+r` (sem caminho pra
     /// agir); `Ctrl+b`/`Ctrl+k`/`Ctrl+q` continuam normais, porque
     /// este buffer nunca tem alteração não salva pra perguntar sobre.
+    /// Também nunca quebra linha (`App::effective_wrap`) — um diff
+    /// não se beneficia de quebra visual, e simplifica a revisão não
+    /// ter que lidar com as duas coisas juntas.
     pub read_only: bool,
+    /// `Some(b)` depois de `M-w` (`toggle-wrap`,
+    /// docs/decisions/0011-quebra-de-linha.md §1/§4) neste buffer —
+    /// vence o que `config.toml` (`wrap`) decidiria por extensão,
+    /// só pra esta sessão (nunca persiste). `None` até a primeira
+    /// vez que a tecla for usada: segue a configuração normalmente.
+    pub wrap_override: Option<bool>,
     /// Destaque de sintaxe deste buffer
     /// (docs/decisions/0010-destaque-de-sintaxe.md) — sempre
     /// construído e mantido em sincronia (`Buffer::sync_highlighter`,
@@ -90,9 +106,10 @@ impl Buffer {
         let (highlighter, highlighted_source, highlighter_revision) = highlighter_for(&document);
         Self {
             document,
-            scroll_top: 0,
+            scroll: crate::wrap::ScrollAnchor::default(),
             scroll_left: 0,
             read_only: false,
+            wrap_override: None,
             highlighter,
             highlighted_source,
             highlighter_revision,
@@ -103,9 +120,10 @@ impl Buffer {
         let (highlighter, highlighted_source, highlighter_revision) = highlighter_for(&document);
         Self {
             document,
-            scroll_top: 0,
+            scroll: crate::wrap::ScrollAnchor::default(),
             scroll_left: 0,
             read_only: true,
+            wrap_override: None,
             highlighter,
             highlighted_source,
             highlighter_revision,
@@ -193,7 +211,7 @@ fn highlighter_for(document: &Document) -> (nas_syntax::Highlighter, String, u64
 /// (uma cópia independente, que pode estar numa revisão diferente da
 /// do `Document` enquanto a fila não é totalmente drenada), nunca
 /// sobre o rope do documento diretamente.
-fn char_to_byte_in(text: &str, idx: usize) -> usize {
+pub(crate) fn char_to_byte_in(text: &str, idx: usize) -> usize {
     text.char_indices()
         .nth(idx)
         .map(|(byte, _)| byte)
@@ -440,6 +458,17 @@ pub struct App {
     /// ver [`ReviewPicker`]. Igual a `overlay`/`prompt`/`palette`:
     /// nenhuma tecla chega à máquina modal enquanto ativa.
     pub review_picker: Option<ReviewPicker>,
+    /// `(width, height)` da área de conteúdo no último
+    /// `ensure_cursor_visible` — `(0, 0)` até o primeiro desenho
+    /// (nenhum teste deste módulo chama `ensure_cursor_visible`, a
+    /// menos que teste rolagem/Page Down/Up de propósito). Página
+    /// (`Page Down`/`Page Up`, item 5 do roadmap da etapa
+    /// 0011-quebra-de-linha) e o movimento por linha visual (item 4)
+    /// precisam saber a largura/altura da tela na hora da tecla, mas
+    /// só o desenho (`ui::draw`) sabe o tamanho de verdade do frame
+    /// — guardado aqui pra `apply_action` ler sem esperar o próximo
+    /// desenho.
+    last_viewport: (usize, usize),
 }
 
 /// Os caminhos efetivos de uma carga de configuração — guardados só
@@ -486,6 +515,7 @@ impl App {
             config_paths: None,
             review: None,
             review_picker: None,
+            last_viewport: (0, 0),
         }
     }
 
@@ -661,12 +691,53 @@ impl App {
         }
     }
 
-    pub fn scroll_top(&self) -> usize {
-        self.buffers[self.active].scroll_top
-    }
-
     pub fn scroll_left(&self) -> usize {
         self.buffers[self.active].scroll_left
+    }
+
+    /// Se a quebra de linha visual vale pro buffer ativo —
+    /// docs/decisions/0011-quebra-de-linha.md §1: a opção `wrap` do
+    /// `config.toml` (`Auto` decide pela extensão — `.md`/`.txt`
+    /// ligado, resto desligado; `On`/`Off` forçam um lado, em
+    /// qualquer arquivo), com `Buffer::wrap_override` (`M-w`) por
+    /// cima, só pra esta sessão. Um buffer somente leitura (revisão,
+    /// ADR 0008 §2) nunca quebra — um diff não se beneficia disso.
+    pub fn effective_wrap(&self) -> bool {
+        let buffer = &self.buffers[self.active];
+        if buffer.read_only {
+            return false;
+        }
+        if let Some(wrap) = buffer.wrap_override {
+            return wrap;
+        }
+        match self.config.wrap {
+            nas_config::WrapOption::On => true,
+            nas_config::WrapOption::Off => false,
+            nas_config::WrapOption::Auto => matches!(
+                buffer
+                    .document
+                    .path()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str()),
+                Some("md") | Some("markdown") | Some("txt")
+            ),
+        }
+    }
+
+    /// As linhas visuais que cabem numa tela de `width` x `height`
+    /// células, a partir da rolagem atual do buffer ativo — base
+    /// única pra régua, conteúdo e posição do cursor (`ui::draw`),
+    /// pra nunca quebrar a mesma linha duas vezes com resultado
+    /// diferente no mesmo frame.
+    pub fn visible_visual_rows(&self, width: usize, height: usize) -> Vec<crate::wrap::VisualRow> {
+        let buffer = &self.buffers[self.active];
+        crate::wrap::forward_rows(
+            &buffer.document,
+            self.effective_wrap(),
+            width,
+            buffer.scroll,
+            height,
+        )
     }
 
     /// O prefixo de sistema pendente (`Ctrl+t` → `"tempo"`), se
@@ -780,6 +851,24 @@ impl App {
         {
             self.open_command_palette();
             return;
+        }
+
+        // `Page Down`/`Page Up` (item 5 do roadmap da etapa
+        // 0011-quebra-de-linha) — nunca chegam ao `nas-keys`: o
+        // tamanho de uma "página" é o tamanho da tela, que só
+        // `nas-term` conhece (`Machine` não sabe de terminal nenhum).
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::PageDown => {
+                    self.page_vertical(true);
+                    return;
+                }
+                KeyCode::PageUp => {
+                    self.page_vertical(false);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -927,8 +1016,8 @@ impl App {
         match action {
             Action::MoveLeft => self.document_mut().move_left(),
             Action::MoveRight => self.document_mut().move_right(),
-            Action::MoveUp => self.document_mut().move_up(),
-            Action::MoveDown => self.document_mut().move_down(),
+            Action::MoveUp => self.move_vertical_visual(false),
+            Action::MoveDown => self.move_vertical_visual(true),
             Action::MoveLineStart => self.document_mut().move_to_line_start(),
             Action::MoveLineEnd => self.document_mut().move_to_line_end(),
             Action::MoveBufferStart => self.document_mut().move_to_buffer_start(),
@@ -1006,7 +1095,173 @@ impl App {
                 self.set_status_message("Ação não disponível na revisão.".to_string());
             }
             Action::GotoHunk => self.review_goto(),
+            Action::ToggleWrap => self.toggle_wrap(),
         }
+    }
+
+    /// `M-w` (docs/decisions/0011-quebra-de-linha.md §1/§4) — liga ou
+    /// desliga a quebra de linha visual só no buffer ativo, por cima
+    /// do que `config.toml` já decidiu. A mensagem avisa o estado
+    /// novo (regra 8, "descobrível") — sem isso, a tecla pareceria
+    /// não ter feito nada numa linha curta que já cabia na tela.
+    fn toggle_wrap(&mut self) {
+        let was_wrapped = self.effective_wrap();
+        self.buffers[self.active].wrap_override = Some(!was_wrapped);
+        let message = if was_wrapped {
+            "Quebra de linha desligada neste buffer."
+        } else {
+            "Quebra de linha ligada neste buffer."
+        };
+        self.set_status_message(message.to_string());
+    }
+
+    /// `Page Down`/`Page Up` — rola o buffer ativo uma tela inteira
+    /// (altura da área de conteúdo no último desenho,
+    /// docs/decisions/0011-quebra-de-linha.md §5) e move o cursor pra
+    /// acompanhar, preservando a coluna de tela (mesma ideia de
+    /// `move_vertical_visual`). Sem nenhum desenho ainda (`height ==
+    /// 0` — nunca aconteceu nos testes deste módulo a menos que
+    /// chamem `ensure_cursor_visible` antes), não faz nada: não há
+    /// tamanho de tela conhecido pra definir "uma página". Tratada
+    /// fora do `nas-keys` (não em `apply_action`/`Action`) porque o
+    /// tamanho da tela é um conceito só de `nas-term` — `Machine` não
+    /// sabe de terminal nenhum (ver `App::handle_key`).
+    fn page_vertical(&mut self, forward: bool) {
+        let (width, height) = self.last_viewport;
+        if height == 0 {
+            return;
+        }
+        let wrap = self.effective_wrap();
+        let buffer = &mut self.buffers[self.active];
+
+        let position = buffer.document.cursor_position();
+        let cursor_global = buffer.document.cursor_offset();
+        let line_start = buffer.document.line_start_offset(position.line);
+        let local_char = cursor_global - line_start;
+        let segments = crate::wrap::segments_for_line(&buffer.document, wrap, width, position.line);
+        let cur_idx = crate::wrap::segment_index_for_char(&segments, local_char);
+        let seg = segments[cur_idx];
+        let local_visual = buffer
+            .document
+            .visual_width_between(line_start + seg.start_char, cursor_global);
+        let screen_col = crate::wrap::screen_column(&seg, local_visual);
+
+        let (target_line, target_seg) = if forward {
+            let anchor = crate::wrap::ScrollAnchor {
+                line: position.line,
+                sub: cur_idx,
+            };
+            let rows = crate::wrap::forward_rows(&buffer.document, wrap, width, anchor, height + 1);
+            match rows.last() {
+                Some(row) => (row.logical_line, row.segment),
+                None => (position.line, seg),
+            }
+        } else {
+            let back = crate::wrap::backward_anchor(
+                &buffer.document,
+                wrap,
+                width,
+                position.line,
+                cur_idx,
+                height + 1,
+            );
+            let target_segments =
+                crate::wrap::segments_for_line(&buffer.document, wrap, width, back.line);
+            let idx = back.sub.min(target_segments.len() - 1);
+            (back.line, target_segments[idx])
+        };
+
+        let target_local = crate::wrap::local_column(&target_seg, screen_col);
+        let target_line_start = buffer.document.line_start_offset(target_line);
+        let from = target_line_start + target_seg.start_char;
+        let to = target_line_start + target_seg.end_char;
+        let offset = buffer
+            .document
+            .char_offset_for_visual_column(from, to, target_local);
+        buffer.document.set_cursor(offset);
+    }
+
+    /// `Action::MoveUp`/`MoveDown` — com a quebra ligada
+    /// (docs/decisions/0011-quebra-de-linha.md §4), anda por linha
+    /// **visual**, não lógica (como `gj`/`gk` do Vim: o natural pra
+    /// ler um parágrafo quebrado em várias linhas da tela). Sem
+    /// quebra, cai no `Document::move_up`/`move_down` de sempre —
+    /// idêntico ao comportamento de antes desta etapa.
+    fn move_vertical_visual(&mut self, forward: bool) {
+        if !self.effective_wrap() {
+            if forward {
+                self.document_mut().move_down();
+            } else {
+                self.document_mut().move_up();
+            }
+            return;
+        }
+
+        let (width, _) = self.last_viewport;
+        let buffer = &mut self.buffers[self.active];
+        let position = buffer.document.cursor_position();
+        let cursor_global = buffer.document.cursor_offset();
+        let line_start = buffer.document.line_start_offset(position.line);
+        let local_char = cursor_global - line_start;
+        let segments = crate::wrap::wrap_line(&buffer.document.line(position.line), width);
+        let seg_idx = crate::wrap::segment_index_for_char(&segments, local_char);
+        let seg = segments[seg_idx];
+        let local_visual = buffer
+            .document
+            .visual_width_between(line_start + seg.start_char, cursor_global);
+        let screen_col = crate::wrap::screen_column(&seg, local_visual);
+
+        let target_seg_idx = if forward {
+            seg_idx.checked_add(1).filter(|&i| i < segments.len())
+        } else {
+            seg_idx.checked_sub(1)
+        };
+
+        if let Some(target_idx) = target_seg_idx {
+            let target = segments[target_idx];
+            let target_local = crate::wrap::local_column(&target, screen_col);
+            let from = line_start + target.start_char;
+            let to = line_start + target.end_char;
+            let offset = buffer
+                .document
+                .char_offset_for_visual_column(from, to, target_local);
+            buffer.document.set_cursor(offset);
+            return;
+        }
+
+        // Já estava no primeiro/último segmento desta linha lógica —
+        // tenta a linha vizinha, como `Document::move_up`/`move_down`
+        // fariam (sem efeito se já for a primeira/última do arquivo).
+        let total_lines = buffer.document.len_lines();
+        let target_line = if forward {
+            if position.line + 1 >= total_lines {
+                return;
+            }
+            position.line + 1
+        } else {
+            if position.line == 0 {
+                return;
+            }
+            position.line - 1
+        };
+
+        let target_text = buffer.document.line(target_line).into_owned();
+        let target_segments = crate::wrap::wrap_line(&target_text, width);
+        let target_seg = if forward {
+            target_segments[0]
+        } else {
+            *target_segments
+                .last()
+                .expect("wrap_line nunca devolve vazio")
+        };
+        let target_local = crate::wrap::local_column(&target_seg, screen_col);
+        let target_line_start = buffer.document.line_start_offset(target_line);
+        let from = target_line_start + target_seg.start_char;
+        let to = target_line_start + target_seg.end_char;
+        let offset = buffer
+            .document
+            .char_offset_for_visual_column(from, to, target_local);
+        buffer.document.set_cursor(offset);
     }
 
     fn open_prompt(&mut self, kind: PromptKind) {
@@ -1538,20 +1793,78 @@ impl App {
     /// Ajusta a rolagem do buffer ativo para que o cursor fique visível
     /// numa área de `width` x `height` células.
     pub fn ensure_cursor_visible(&mut self, width: usize, height: usize) {
-        let position = self.document().cursor_position();
-        let visual_column = self.document().cursor_visual_column();
+        self.last_viewport = (width, height);
+        let wrap = self.effective_wrap();
         let buffer = &mut self.buffers[self.active];
 
-        if position.line < buffer.scroll_top {
-            buffer.scroll_top = position.line;
-        } else if position.line >= buffer.scroll_top + height {
-            buffer.scroll_top = position.line + 1 - height;
+        if !wrap {
+            let position = buffer.document.cursor_position();
+            let visual_column = buffer.document.cursor_visual_column();
+
+            if position.line < buffer.scroll.line {
+                buffer.scroll = crate::wrap::ScrollAnchor {
+                    line: position.line,
+                    sub: 0,
+                };
+            } else if position.line >= buffer.scroll.line + height {
+                buffer.scroll = crate::wrap::ScrollAnchor {
+                    line: position.line + 1 - height,
+                    sub: 0,
+                };
+            }
+
+            if visual_column < buffer.scroll_left {
+                buffer.scroll_left = visual_column;
+            } else if width > 0 && visual_column >= buffer.scroll_left + width {
+                buffer.scroll_left = visual_column + 1 - width;
+            }
+            return;
         }
 
-        if visual_column < buffer.scroll_left {
-            buffer.scroll_left = visual_column;
-        } else if width > 0 && visual_column >= buffer.scroll_left + width {
-            buffer.scroll_left = visual_column + 1 - width;
+        // Com a quebra ligada, nunca rola pro lado — a própria
+        // quebra evita que uma linha precise disso (item 5 do
+        // roadmap da etapa 0011-quebra-de-linha).
+        buffer.scroll_left = 0;
+
+        let position = buffer.document.cursor_position();
+        let cursor_global = buffer.document.cursor_offset();
+        let line_start = buffer.document.line_start_offset(position.line);
+        let local_char = cursor_global - line_start;
+        let segments = crate::wrap::wrap_line(&buffer.document.line(position.line), width);
+        let cursor_sub = crate::wrap::segment_index_for_char(&segments, local_char);
+
+        let anchor_start =
+            crate::wrap::anchor_start_offset(&buffer.document, true, width, buffer.scroll);
+        if cursor_global < anchor_start {
+            buffer.scroll = crate::wrap::ScrollAnchor {
+                line: position.line,
+                sub: cursor_sub,
+            };
+            return;
+        }
+
+        // Pode estar visível ou abaixo da janela — percorre pra
+        // frente, no máximo `height` linhas visuais (nunca o
+        // documento inteiro, item 7 do roadmap), pra descobrir qual
+        // dos dois. Também se corrige por conta própria se a âncora
+        // guardada estiver de alguma forma inválida (ex.: depois de
+        // uma edição que encurtou o documento) — o mesmo caminho de
+        // "não visível" resolve.
+        let cursor_row_start = segments[cursor_sub].start_char;
+        let visible =
+            crate::wrap::forward_rows(&buffer.document, true, width, buffer.scroll, height);
+        let already_visible = visible.iter().any(|row| {
+            row.logical_line == position.line && row.segment.start_char == cursor_row_start
+        });
+        if !already_visible {
+            buffer.scroll = crate::wrap::backward_anchor(
+                &buffer.document,
+                true,
+                width,
+                position.line,
+                cursor_sub,
+                height,
+            );
         }
     }
 
@@ -6654,5 +6967,234 @@ mod tests {
         app.handle_key(ctrl_key(KeyCode::Char('s')));
 
         assert_eq!(app.status_message(), Some("Salvo."));
+    }
+
+    // docs/decisions/0011-quebra-de-linha.md
+
+    #[test]
+    fn wrap_auto_liga_em_markdown_e_txt_e_desliga_no_resto() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        for (name, expected) in [
+            ("livro.md", true),
+            ("notas.txt", true),
+            ("codigo.rs", false),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, "conteudo").unwrap();
+            let app = App::with_layout(Document::open(&path).expect("abrir"), Layout::Qwerty);
+            assert_eq!(
+                app.effective_wrap(),
+                expected,
+                "{name}: wrap=auto deveria ser {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn alt_w_liga_a_quebra_so_no_buffer_ativo() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let a_path = dir.path().join("a.rs");
+        fs::write(&a_path, "a").unwrap();
+        let b_path = dir.path().join("b.rs");
+        fs::write(&b_path, "b").unwrap();
+
+        let mut app =
+            App::with_layout(Document::open(&a_path).expect("abrir a.rs"), Layout::Qwerty);
+        app.buffers
+            .push(Buffer::new(Document::open(&b_path).expect("abrir b.rs")));
+        assert!(
+            !app.effective_wrap(),
+            "codigo.rs começa sem quebra (wrap=auto)"
+        );
+
+        app.handle_key(alt_key(KeyCode::Char('w')));
+        assert!(app.effective_wrap());
+        assert_eq!(
+            app.status_message(),
+            Some("Quebra de linha ligada neste buffer.")
+        );
+
+        app.active = 1;
+        assert!(
+            !app.effective_wrap(),
+            "o outro buffer não devia ter sido afetado por M-w no primeiro"
+        );
+
+        app.active = 0;
+        app.handle_key(alt_key(KeyCode::Char('w')));
+        assert!(!app.effective_wrap());
+        assert_eq!(
+            app.status_message(),
+            Some("Quebra de linha desligada neste buffer.")
+        );
+    }
+
+    #[test]
+    fn move_down_e_up_andam_por_linha_visual_com_a_quebra_ligada() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.config.wrap = nas_config::WrapOption::On;
+        app.document_mut().replace_all("0123456789 abcdefghij");
+        app.document_mut().move_to_buffer_start();
+        app.ensure_cursor_visible(10, 5); // largura 10: quebra em dois segmentos.
+
+        app.handle_key(key(KeyCode::Char('k'))); // move-down
+        assert_eq!(
+            app.document().cursor_position().line,
+            0,
+            "a quebra não cria uma linha lógica nova"
+        );
+        assert_eq!(
+            app.document().cursor_offset(),
+            11,
+            "deveria ir pro início do segundo segmento, mesma coluna de tela"
+        );
+
+        app.handle_key(key(KeyCode::Char('l'))); // move-up
+        assert_eq!(
+            app.document().cursor_offset(),
+            0,
+            "volta pro primeiro segmento"
+        );
+    }
+
+    #[test]
+    fn move_down_sem_quebra_continua_andando_por_linha_logica() {
+        // Comportamento de antes desta etapa, intacto quando a quebra
+        // está desligada (ou `wrap = "off"`, ou a extensão não é
+        // auto-detectada) — `MoveDown`/`MoveUp` continuam
+        // `Document::move_down`/`move_up`.
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        assert!(!app.effective_wrap());
+        app.document_mut().replace_all("primeira\nsegunda");
+        app.document_mut().move_to_buffer_start();
+
+        app.handle_key(key(KeyCode::Char('k'))); // move-down
+        assert_eq!(app.document().cursor_position().line, 1);
+    }
+
+    #[test]
+    fn page_down_e_up_movem_o_cursor_por_uma_tela() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let mut content = String::new();
+        for i in 0..30 {
+            content.push_str(&format!("linha {i}\n"));
+        }
+        app.document_mut().replace_all(&content);
+        app.document_mut().move_to_buffer_start();
+        app.ensure_cursor_visible(20, 10); // tela de 10 linhas, sem quebra.
+
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.document().cursor_position().line, 10);
+
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.document().cursor_position().line, 0);
+    }
+
+    #[test]
+    fn redimensionar_com_cursor_no_meio_do_paragrafo_mantem_o_cursor_visivel() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.config.wrap = nas_config::WrapOption::On;
+        let paragraph = "palavra ".repeat(30);
+        let trimmed = paragraph.trim_end().to_string();
+        app.document_mut().replace_all(&trimmed);
+        app.document_mut().set_cursor(trimmed.chars().count() / 2);
+
+        app.ensure_cursor_visible(40, 5);
+        // "Redimensiona" pro conteúdo caber numa tela mais estreita —
+        // a mesma chamada de sempre (`ui::draw` chama isto a cada
+        // frame com o tamanho atual), só com uma largura menor.
+        app.ensure_cursor_visible(8, 5);
+
+        let rows = app.visible_visual_rows(8, 5);
+        let position = app.document().cursor_position();
+        let cursor_global = app.document().cursor_offset();
+        let line_start = app.document().line_start_offset(position.line);
+        let local_char = cursor_global - line_start;
+
+        let visible = rows.iter().any(|row| {
+            row.logical_line == position.line
+                && local_char >= row.segment.start_char
+                && local_char <= row.segment.end_char
+        });
+        assert!(
+            visible,
+            "cursor deveria continuar visível depois de redimensionar — linhas visuais: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn rolagem_acompanha_o_cursor_por_linha_visual() {
+        // Item 5 do roadmap: "rolagem por linha visual" — uma tela de
+        // 1 linha de altura já precisa rolar pra mostrar o segundo
+        // segmento de uma única linha lógica quebrada.
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.config.wrap = nas_config::WrapOption::On;
+        app.document_mut().replace_all("0123456789 abcdefghij");
+        app.document_mut().move_to_buffer_start();
+        app.ensure_cursor_visible(10, 1);
+        assert_eq!(
+            app.buffers[app.active].scroll,
+            crate::wrap::ScrollAnchor { line: 0, sub: 0 }
+        );
+
+        app.handle_key(key(KeyCode::Char('k'))); // move-down
+        app.ensure_cursor_visible(10, 1);
+        assert_eq!(
+            app.buffers[app.active].scroll,
+            crate::wrap::ScrollAnchor { line: 0, sub: 1 }
+        );
+
+        app.handle_key(key(KeyCode::Char('l'))); // move-up
+        app.ensure_cursor_visible(10, 1);
+        assert_eq!(
+            app.buffers[app.active].scroll,
+            crate::wrap::ScrollAnchor { line: 0, sub: 0 }
+        );
+    }
+
+    #[test]
+    fn benchmark_simples_rolar_e_digitar_num_markdown_de_1mb_e_rapido() {
+        // Item 7 do roadmap: "calcule a quebra só para a região
+        // visível... nunca do arquivo inteiro a cada frame" — não é
+        // um benchmark de verdade (o projeto não usa `criterion`, ver
+        // o mesmo tipo de teste em nas-syntax), só uma rede de
+        // segurança contra rolar/digitar voltarem a custar o tamanho
+        // do arquivo inteiro.
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("livro.md");
+        let paragraph = "palavra ".repeat(200); // ~1600 bytes por parágrafo
+        let mut content = String::with_capacity(1_100_000);
+        while content.len() < 1_000_000 {
+            content.push_str(paragraph.trim_end());
+            content.push_str("\n\n");
+        }
+        fs::write(&path, &content).unwrap();
+
+        let mut app = App::with_layout(
+            Document::open(&path).expect("abrir livro.md"),
+            Layout::Qwerty,
+        );
+        assert!(app.effective_wrap(), "livro.md deveria quebrar (wrap=auto)");
+
+        app.document_mut().move_to_buffer_end();
+        app.ensure_cursor_visible(80, 40);
+
+        let start = std::time::Instant::now();
+        // "rolar": recalcula as linhas visuais da tela, como
+        // `ui::draw` faria a cada frame.
+        for _ in 0..20 {
+            app.ensure_cursor_visible(80, 40);
+            let _ = app.visible_visual_rows(80, 40);
+        }
+        // "digitar": uma inserção de verdade, no fim do arquivo.
+        app.document_mut().insert_char('!');
+        app.ensure_cursor_visible(80, 40);
+        let _ = app.visible_visual_rows(80, 40);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "rolar e digitar num markdown de 1 MB levou {elapsed:?} — deveria ser imperceptível"
+        );
     }
 }

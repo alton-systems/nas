@@ -78,17 +78,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     app.ensure_cursor_visible(content_area.width as usize, content_area.height as usize);
 
+    // Uma lista só de linhas visuais, base de régua/conteúdo/cursor —
+    // os três têm que concordar sobre onde cada linha lógica cai na
+    // tela, nunca quebrar a mesma linha duas vezes com resultado
+    // diferente no mesmo frame (docs/decisions/0011-quebra-de-linha.md).
+    let visual_rows =
+        app.visible_visual_rows(content_area.width as usize, content_area.height as usize);
+
     if app.config().line_numbers {
-        draw_gutter(frame, gutter_area, app, gutter_width);
+        draw_gutter(frame, gutter_area, gutter_width, &visual_rows);
     }
-    draw_content(frame, content_area, app);
+    draw_content(frame, content_area, app, &visual_rows);
     draw_status(frame, status_area, app);
     draw_echo_area(frame, echo_area, &echo_lines);
 
     if app.prompt.is_some() {
         place_prompt_cursor(frame, echo_area, app);
     } else {
-        place_cursor(frame, content_area, app);
+        place_cursor(frame, content_area, app, &visual_rows);
     }
 }
 
@@ -247,17 +254,31 @@ fn shortcut_label(entry: &CatalogEntry) -> String {
         .join(" ")
 }
 
-fn visible_line_range(app: &App, height: usize) -> std::ops::Range<usize> {
-    let total = app.document().len_lines();
-    let start = app.scroll_top().min(total);
-    let end = (start + height).min(total);
-    start..end
-}
+/// Cor do marcador de continuação (`↪`) na régua — provisória, mesma
+/// ressalva de `HINT_KEY_COLOR`: a margem ainda não tem um sistema de
+/// temas próprio (só o destaque de sintaxe tem, ADR 0010); a futura
+/// margem de autoria/revisão deveria unificar as três quando chegar.
+const WRAP_CONTINUATION_COLOR: Color = Color::Rgb(0x5D, 0x66, 0x72);
 
-fn draw_gutter(frame: &mut Frame, area: Rect, app: &App, gutter_width: usize) {
+fn draw_gutter(
+    frame: &mut Frame,
+    area: Rect,
+    gutter_width: usize,
+    rows: &[crate::wrap::VisualRow],
+) {
     let number_width = gutter_width - 1;
-    let lines: Vec<Line> = visible_line_range(app, area.height as usize)
-        .map(|idx| Line::from(format!("{:>number_width$} ", idx + 1)))
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|row| {
+            if row.segment.is_first {
+                Line::from(format!("{:>number_width$} ", row.logical_line + 1))
+            } else {
+                Line::styled(
+                    format!("{:>number_width$} ", "↪"),
+                    Style::default().fg(WRAP_CONTINUATION_COLOR),
+                )
+            }
+        })
         .collect();
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().add_modifier(Modifier::DIM)),
@@ -265,43 +286,35 @@ fn draw_gutter(frame: &mut Frame, area: Rect, app: &App, gutter_width: usize) {
     );
 }
 
-fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
+fn draw_content(frame: &mut Frame, area: Rect, app: &App, rows: &[crate::wrap::VisualRow]) {
     let selection = app.document().selection_range();
     let is_review = app.modal.state() == ModalState::Review;
-    let line_range = visible_line_range(app, area.height as usize);
 
     // Uma consulta só, cobrindo a tela inteira (item 2 do roadmap da
-    // etapa: "destaque só das linhas visíveis") — nunca uma por
+    // ADR 0010: "destaque só das linhas visíveis") — nunca uma por
     // linha, e nunca o arquivo inteiro.
-    let highlights = if !is_review && app.config().syntax {
+    let highlights = if !is_review && app.config().syntax && !rows.is_empty() {
         let source = app.document().full_text();
-        let start_byte = app.document().line_to_byte(line_range.start) as u32;
-        let end_byte = if line_range.end >= app.document().len_lines() {
+        let first_line = rows[0].logical_line;
+        let last_line = rows[rows.len() - 1].logical_line;
+        let start_byte = app.document().line_to_byte(first_line) as u32;
+        let end_byte = if last_line + 1 >= app.document().len_lines() {
             app.document().len_bytes() as u32
         } else {
-            app.document().line_to_byte(line_range.end) as u32
+            app.document().line_to_byte(last_line + 1) as u32
         };
         app.highlighter().highlights(&source, start_byte..end_byte)
     } else {
         Vec::new()
     };
 
-    let lines: Vec<Line> = line_range
-        .map(|idx| {
-            let text = app.document().line(idx).into_owned();
+    let lines: Vec<Line> = rows
+        .iter()
+        .map(|row| {
             if is_review {
-                review_line(text)
+                review_line(app.document().line(row.logical_line).into_owned())
             } else {
-                let line_start_char = app.document().line_start_offset(idx);
-                let line_start_byte = app.document().line_to_byte(idx);
-                styled_line(
-                    text,
-                    line_start_char,
-                    line_start_byte,
-                    &highlights,
-                    app.theme(),
-                    selection,
-                )
+                render_visual_row(app, row, &highlights, selection)
             }
         })
         .collect();
@@ -309,6 +322,47 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(lines).scroll((0, app.scroll_left() as u16)),
         area,
     );
+}
+
+/// Desenha uma linha visual — o trecho (`row.segment`) da linha
+/// lógica, com destaque de sintaxe e seleção
+/// (`styled_line`, inalterado: já é genérico sobre "um trecho de
+/// texto com sua posição global", não sabe se é uma linha inteira ou
+/// um segmento de uma quebra), mais a indentação preservada
+/// (docs/decisions/0011-quebra-de-linha.md §2) na frente de toda
+/// continuação.
+fn render_visual_row(
+    app: &App,
+    row: &crate::wrap::VisualRow,
+    highlights: &[nas_syntax::HighlightSpan],
+    selection: Option<(usize, usize)>,
+) -> Line<'static> {
+    let line_text = app.document().line(row.logical_line);
+    let seg = row.segment;
+    let seg_text: String = line_text
+        .chars()
+        .skip(seg.start_char)
+        .take(seg.end_char - seg.start_char)
+        .collect();
+
+    let line_start_char = app.document().line_start_offset(row.logical_line);
+    let line_start_byte = app.document().line_to_byte(row.logical_line);
+    let seg_start_char = line_start_char + seg.start_char;
+    let seg_start_byte = line_start_byte + crate::app::char_to_byte_in(&line_text, seg.start_char);
+    drop(line_text);
+
+    let mut line = styled_line(
+        seg_text,
+        seg_start_char,
+        seg_start_byte,
+        highlights,
+        app.theme(),
+        selection,
+    );
+    if !seg.is_first && seg.indent_cols > 0 {
+        line.spans.insert(0, Span::raw(" ".repeat(seg.indent_cols)));
+    }
+    line
 }
 
 /// O estilo ratatui de um escopo de destaque (`None` = texto normal)
@@ -656,20 +710,50 @@ fn truncate_left(s: &str, max_width: usize) -> String {
         .collect()
 }
 
-fn place_cursor(frame: &mut Frame, content_area: Rect, app: &App) {
+/// Posiciona o cursor do terminal na linha visual onde o cursor do
+/// documento cai — `rows` (a mesma lista que `draw_gutter`/
+/// `draw_content` acabaram de desenhar) já diz em que linha da tela
+/// cada linha visual está; só falta achar qual delas é a do cursor e
+/// a coluna de tela dentro dela (`wrap::screen_column`, que soma a
+/// indentação de volta numa continuação).
+fn place_cursor(frame: &mut Frame, content_area: Rect, app: &App, rows: &[crate::wrap::VisualRow]) {
     let position = app.document().cursor_position();
-    let visual_column = app.document().cursor_visual_column();
-    let scroll_top = app.scroll_top();
+    let cursor_global = app.document().cursor_offset();
+    let line_start = app.document().line_start_offset(position.line);
+    let local_char = cursor_global - line_start;
+
+    let wrap = app.effective_wrap();
+    let segments = crate::wrap::segments_for_line(
+        app.document(),
+        wrap,
+        content_area.width as usize,
+        position.line,
+    );
+    let target_idx = crate::wrap::segment_index_for_char(&segments, local_char);
+    let target_start_char = segments[target_idx].start_char;
+
+    let Some(row_index) = rows.iter().position(|row| {
+        row.logical_line == position.line && row.segment.start_char == target_start_char
+    }) else {
+        // Fora da janela visível — não deveria acontecer,
+        // `App::ensure_cursor_visible` já corrige isso antes de
+        // `rows` ser calculado, mas não há cursor pra desenhar se
+        // acontecer mesmo assim.
+        return;
+    };
+
+    let seg = rows[row_index].segment;
+    let local_visual = app
+        .document()
+        .visual_width_between(line_start + seg.start_char, cursor_global);
+    let screen_col = crate::wrap::screen_column(&seg, local_visual);
     let scroll_left = app.scroll_left();
 
-    let within_rows =
-        position.line >= scroll_top && position.line - scroll_top < content_area.height as usize;
-    let within_cols =
-        visual_column >= scroll_left && visual_column - scroll_left < content_area.width as usize;
-
-    if within_rows && within_cols {
-        let x = content_area.x + (visual_column - scroll_left) as u16;
-        let y = content_area.y + (position.line - scroll_top) as u16;
+    let within_col =
+        screen_col >= scroll_left && screen_col - scroll_left < content_area.width as usize;
+    if within_col {
+        let x = content_area.x + (screen_col - scroll_left) as u16;
+        let y = content_area.y + row_index as u16;
         frame.set_cursor_position((x, y));
     }
 }
@@ -1227,6 +1311,124 @@ mod tests {
                 scope.key()
             );
         }
+    }
+
+    // docs/decisions/0011-quebra-de-linha.md
+
+    fn app_with_wrap_on(content: &str) -> App {
+        let mut document = Document::empty();
+        for ch in content.chars() {
+            document.insert_char(ch);
+        }
+        let mut app = App::with_layout(document, Layout::Qwerty);
+        app.attach_config(
+            nas_config::Config {
+                wrap: nas_config::WrapOption::On,
+                ..nas_config::Config::default()
+            },
+            None,
+            None,
+        );
+        app
+    }
+
+    #[test]
+    fn margem_mostra_numero_na_primeira_linha_visual_e_marcador_na_continuacao() {
+        let mut app = app_with_wrap_on("0123456789 abcdefghij");
+
+        // Régua de 1 dígito (gutter_width = 2) + 10 colunas de
+        // conteúdo = 12; altura 4 = 2 linhas de conteúdo (status +
+        // echo area levam as outras duas).
+        let backend = TestBackend::new(12, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        assert_eq!(buffer[(0u16, 0)].symbol(), "1");
+        assert_eq!(buffer[(0u16, 1)].symbol(), "↪");
+        assert_eq!(buffer[(0u16, 1)].fg, Color::Rgb(0x5D, 0x66, 0x72));
+
+        assert_eq!(buffer[(2u16, 0)].symbol(), "0");
+        assert_eq!(buffer[(2u16, 1)].symbol(), "a");
+    }
+
+    #[test]
+    fn cursor_no_limite_entre_dois_segmentos_fica_no_inicio_do_segundo() {
+        let mut app = app_with_wrap_on("0123456789 abcdefghij");
+        // Char 11 é o início de "abcdefghij" — exatamente a fronteira
+        // entre os dois segmentos (o espaço, char 10, é descartado da
+        // quebra).
+        app.document_mut().set_cursor(11);
+
+        let backend = TestBackend::new(12, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+
+        let cursor = terminal.get_cursor_position().expect("cursor desenhado");
+        assert_eq!(
+            (cursor.x, cursor.y),
+            (2, 1),
+            "deveria estar na coluna 0 do conteúdo (x=2, depois da régua), segunda linha visual"
+        );
+    }
+
+    #[test]
+    fn selecao_atravessando_a_quebra_fica_reversa_nas_duas_linhas_visuais() {
+        use ratatui::style::Modifier as StyleModifier;
+
+        let mut app = app_with_wrap_on("0123456789 abcdefghij");
+        app.document_mut().select_all();
+
+        let backend = TestBackend::new(12, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        assert!(buffer[(2u16, 0)].modifier.contains(StyleModifier::REVERSED));
+        assert!(buffer[(2u16, 1)].modifier.contains(StyleModifier::REVERSED));
+    }
+
+    #[test]
+    fn destaque_de_sintaxe_continua_atraves_da_quebra() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("a.rs");
+        let comment = format!("// {}", "palavra ".repeat(10));
+        std::fs::write(&path, &comment).unwrap();
+
+        let mut app = App::with_layout(Document::open(&path).expect("abrir a.rs"), Layout::Qwerty);
+        app.attach_config(
+            nas_config::Config {
+                wrap: nas_config::WrapOption::On,
+                ..nas_config::Config::default()
+            },
+            None,
+            None,
+        );
+
+        let backend = TestBackend::new(12, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        let comment_color = Color::Rgb(0x7A, 0x82, 0x8E);
+        assert_eq!(
+            buffer[(2u16, 0)].fg,
+            comment_color,
+            "primeira linha visual deveria estar na cor de comentário"
+        );
+        assert_eq!(
+            buffer[(2u16, 1)].fg,
+            comment_color,
+            "a continuação da quebra também é parte do mesmo comentário"
+        );
     }
 
     #[test]
