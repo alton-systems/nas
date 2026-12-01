@@ -1,0 +1,65 @@
+; Destaque de sintaxe do nas (docs/decisions/0010-destaque-de-sintaxe.md) —
+; curada à mão, bem mais curta que o `highlights.scm` que o próprio
+; `tree-sitter-rust` empacota: o tema padrão "console" só distingue
+; comentário/palavra-chave/string/número/constante/tipo (o resto fica
+; na cor normal do texto), então as centenas de padrões de função,
+; variável, construtor etc. que o arquivo oficial tem não têm pra onde
+; apontar aqui — adicioná-los seria destaque que o tema nunca usa.
+
+(line_comment) @comment
+(block_comment) @comment
+
+(string_literal) @string
+(raw_string_literal) @string
+(char_literal) @string
+
+(integer_literal) @number
+(float_literal) @number
+(boolean_literal) @constant
+
+(type_identifier) @type
+(primitive_type) @type
+
+(mutable_specifier) @keyword
+(crate) @keyword
+(super) @keyword
+
+[
+  "as"
+  "async"
+  "await"
+  "break"
+  "const"
+  "continue"
+  "default"
+  "dyn"
+  "else"
+  "enum"
+  "extern"
+  "fn"
+  "for"
+  "gen"
+  "if"
+  "impl"
+  "in"
+  "let"
+  "loop"
+  "macro_rules!"
+  "match"
+  "mod"
+  "move"
+  "pub"
+  "raw"
+  "ref"
+  "return"
+  "static"
+  "struct"
+  "trait"
+  "type"
+  "union"
+  "unsafe"
+  "use"
+  "where"
+  "while"
+  "yield"
+] @keyword

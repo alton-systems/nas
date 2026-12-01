@@ -1,9 +1,14 @@
 //! Títulos de Markdown como símbolos (ADR 0006 §8, etapa 3f-prep) —
 //! só cabeçalhos ATX (`# título`, até `######`); não precisa de uma
 //! gramática Tree-sitter pra algo tão simples de reconhecer por
-//! linha.
+//! linha. O destaque de sintaxe (`highlights`, ADR 0010) reaproveita
+//! esse mesmo raciocínio pra título/código/link — ver
+//! `crate::highlight` pelo porquê de não usar uma gramática completa
+//! (bloco + inline) só por esses três escopos.
 
-use crate::{Symbol, SymbolKind};
+use std::ops::Range;
+
+use crate::{HighlightSpan, Scope, Symbol, SymbolKind};
 
 pub(crate) fn list_symbols(source: &str) -> Vec<Symbol> {
     let lines: Vec<&str> = source.lines().collect();
@@ -56,6 +61,98 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
     }
     let text = rest.trim().trim_end_matches('#').trim().to_string();
     Some((level, text))
+}
+
+/// Destaque de Markdown: títulos (linha inteira), blocos de código
+/// cercados (` ``` `/`~~~`, conteúdo só — a cerca em si não ganha
+/// escopo) e, dentro de qualquer outra linha, spans de código inline
+/// (`` `código` ``) e links (`[texto](url)`). Sempre escaneia o
+/// arquivo inteiro (o estado "dentro de uma cerca" só se sabe lendo
+/// do início — ver o comentário em `crate::highlight`) e só então
+/// filtra pro intervalo pedido.
+pub(crate) fn highlights(source: &str, byte_range: Range<u32>) -> Vec<HighlightSpan> {
+    let mut spans = Vec::new();
+    let mut offset: usize = 0;
+    let mut in_fence = false;
+
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        let line_start = offset as u32;
+        let line_end = line_start + trimmed.len() as u32;
+        offset += line.len();
+
+        let fence = trimmed.trim_start();
+        if fence.starts_with("```") || fence.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            if !trimmed.is_empty() {
+                spans.push(HighlightSpan {
+                    start_byte: line_start,
+                    end_byte: line_end,
+                    scope: Scope::Code,
+                });
+            }
+            continue;
+        }
+        if parse_atx_heading(trimmed).is_some() {
+            spans.push(HighlightSpan {
+                start_byte: line_start,
+                end_byte: line_end,
+                scope: Scope::Heading,
+            });
+            continue;
+        }
+        scan_inline(trimmed, line_start, &mut spans);
+    }
+
+    spans.retain(|s| s.start_byte < byte_range.end && s.end_byte > byte_range.start);
+    spans
+}
+
+/// Spans de código (`` `...` ``) e link (`[...](...)`) dentro de
+/// **uma** linha — nem um nem outro atravessa quebra de linha nesta
+/// implementação (simplificação deliberada: um escaneamento de texto,
+/// não uma gramática; ver `crate::highlight`).
+fn scan_inline(line: &str, line_start: u32, spans: &mut Vec<HighlightSpan>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                if let Some(rel_end) = line[i + 1..].find('`') {
+                    let end = i + 1 + rel_end + 1;
+                    spans.push(HighlightSpan {
+                        start_byte: line_start + i as u32,
+                        end_byte: line_start + end as u32,
+                        scope: Scope::Code,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            b'[' => {
+                if let Some(rel_bracket) = line[i + 1..].find(']') {
+                    let after_bracket = i + 1 + rel_bracket + 1;
+                    if bytes.get(after_bracket) == Some(&b'(')
+                        && let Some(rel_paren) = line[after_bracket + 1..].find(')')
+                    {
+                        let end = after_bracket + 1 + rel_paren + 1;
+                        spans.push(HighlightSpan {
+                            start_byte: line_start + i as u32,
+                            end_byte: line_start + end as u32,
+                            scope: Scope::Link,
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 #[cfg(test)]
