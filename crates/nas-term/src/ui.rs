@@ -1355,6 +1355,42 @@ mod tests {
     }
 
     #[test]
+    fn indentacao_pendurada_de_lista_markdown_alinha_a_continuacao() {
+        // ADR 0011 §1: num .md, a continuação de um item de lista
+        // alinha com o texto depois do marcador ("- "), não repete o
+        // marcador — só a largura dele (2 colunas) vira recuo.
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("livro.md");
+        std::fs::write(
+            &path,
+            "- item de lista bem longo que precisa quebrar a linha",
+        )
+        .unwrap();
+
+        let mut app = App::with_layout(
+            Document::open(&path).expect("abrir livro.md"),
+            Layout::Qwerty,
+        );
+        assert!(app.effective_wrap(), "livro.md deveria quebrar (wrap=auto)");
+
+        let backend = TestBackend::new(17, 4); // régua(2) + 15 colunas de conteúdo
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        assert_eq!(buffer[(2u16, 0)].symbol(), "-");
+        assert_eq!(buffer[(2u16, 1)].symbol(), " ");
+        assert_eq!(buffer[(3u16, 1)].symbol(), " ");
+        assert_ne!(
+            buffer[(4u16, 1)].symbol(),
+            " ",
+            "o texto da continuação deveria começar logo depois do recuo"
+        );
+    }
+
+    #[test]
     fn cursor_no_limite_entre_dois_segmentos_fica_no_inicio_do_segundo() {
         let mut app = app_with_wrap_on("0123456789 abcdefghij");
         // Char 11 é o início de "abcdefghij" — exatamente a fronteira
@@ -1373,6 +1409,39 @@ mod tests {
             (cursor.x, cursor.y),
             (2, 1),
             "deveria estar na coluna 0 do conteúdo (x=2, depois da régua), segunda linha visual"
+        );
+    }
+
+    #[test]
+    fn cursor_no_espaco_descartado_fica_no_inicio_da_proxima_linha_visual() {
+        // ADR 0011 §2 (decisão): o espaço que não cabe e é descartado
+        // da quebra (`wrap::wrap_line`) não pertence a nenhum dos dois
+        // segmentos — o cursor sentado exatamente nele é tratado como
+        // se já estivesse no início da continuação, nunca numa coluna
+        // depois do fim da primeira linha visual.
+        let mut app = app_with_wrap_on("0123456789 abcdefghij");
+        // Char 10 é o próprio espaço descartado: "0123456789" termina
+        // em 10, "abcdefghij" começa em 11.
+        app.document_mut().set_cursor(10);
+
+        let backend = TestBackend::new(12, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+
+        let cursor = terminal
+            .get_cursor_position()
+            .expect("cursor deveria estar visível mesmo no espaço descartado");
+        assert!(
+            cursor.x < 12,
+            "coluna do cursor ({}) nunca pode passar da largura do terminal",
+            cursor.x
+        );
+        assert_eq!(
+            (cursor.x, cursor.y),
+            (2, 1),
+            "início da segunda linha visual — mesma posição de um cursor no char 11"
         );
     }
 
