@@ -440,6 +440,14 @@ impl Document {
     /// quebra linha visualmente (`nas-term`, docs/decisions/0011-quebra-de-linha.md)
     /// achar a coluna do cursor relativa a um trecho visual
     /// específico de uma linha, não a linha inteira.
+    ///
+    /// Com `to < from`, devolve `0` (o laço simplesmente não roda) em
+    /// vez de um resultado sem sentido — nunca um erro. É exatamente
+    /// o que `nas-term::wrap::segment_index_for_char` usa de propósito
+    /// pra um cursor sentado no espaço descartado de uma quebra (ADR
+    /// 0011 §2): `to` é a posição real (antes do início do segmento
+    /// que a busca escolheu), e `0` de largura é o que posiciona o
+    /// cursor bem no início dele, nunca numa coluna inválida.
     pub fn visual_width_between(&self, from: usize, to: usize) -> usize {
         grapheme_width_between(&self.rope, from, to)
     }
@@ -1171,6 +1179,19 @@ mod tests {
         // — é o que uma linha visual (um segmento de uma quebra) usa.
         assert_eq!(doc.visual_width_between(3, 5), 2);
         assert_eq!(doc.char_offset_for_visual_column(3, 5, 1), 4);
+    }
+
+    #[test]
+    fn visual_width_between_com_to_menor_que_from_e_zero() {
+        // ADR 0011 §2: `nas-term::wrap` conta com isto pra posicionar
+        // o cursor no início de um segmento quando ele está, na
+        // verdade, um pouco antes dele (o espaço descartado de uma
+        // quebra) — nunca um `usize` que estourasse por subtração.
+        let mut doc = Document::empty();
+        for ch in "ola mundo".chars() {
+            doc.insert_char(ch);
+        }
+        assert_eq!(doc.visual_width_between(5, 3), 0);
     }
 
     #[test]

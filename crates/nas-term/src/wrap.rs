@@ -71,10 +71,8 @@ fn graphemes_of(text: &str) -> Vec<(usize, usize, usize, &str)> {
 }
 
 /// Quantas colunas a indentação (espaços/tabs contíguos) no início de
-/// `graphemes` ocupa — travada bem abaixo de `width`, pra sempre
-/// sobrar pelo menos 1 coluna de conteúdo numa continuação, mesmo
-/// numa linha absurdamente indentada numa tela estreita.
-fn leading_indent_cols(graphemes: &[(usize, usize, usize, &str)], width: usize) -> usize {
+/// `graphemes` ocupa.
+fn plain_whitespace_cols(graphemes: &[(usize, usize, usize, &str)]) -> usize {
     let mut cols = 0;
     for &(.., w, text) in graphemes {
         if text == " " || text == "\t" {
@@ -83,6 +81,90 @@ fn leading_indent_cols(graphemes: &[(usize, usize, usize, &str)], width: usize) 
             break;
         }
     }
+    cols
+}
+
+/// Indentação pendurada (*hanging indent*) de um item de lista
+/// (`- `/`* `/`+ `/`1. `/`1) `) ou de uma citação (`> `, podendo
+/// repetir pra uma citação aninhada, e podendo conter uma lista
+/// dentro — `> - item`) no início de `graphemes` — só pra buffers
+/// Markdown (docs/decisions/0011-quebra-de-linha.md §1): a
+/// continuação deve alinhar com o **texto** depois do marcador, não
+/// com o próprio marcador, que nunca é repetido numa continuação
+/// (só a largura dele conta como recuo). `None` se a linha não
+/// começa com nenhum dos dois — cai na indentação normal (só
+/// espaços/tabs, `plain_whitespace_cols`).
+fn markdown_hanging_prefix_cols(graphemes: &[(usize, usize, usize, &str)]) -> Option<usize> {
+    let mut i = 0;
+    let mut cols = plain_whitespace_cols(graphemes);
+    while i < graphemes.len() && matches!(graphemes[i].3, " " | "\t") {
+        i += 1;
+    }
+
+    let mut saw_marker = false;
+
+    // Zero ou mais "> " (citação, aninhada: "> > ") — cada ">" conta,
+    // com ou sem o espaço depois (`>texto` também é citação).
+    while i < graphemes.len() && graphemes[i].3 == ">" {
+        cols += graphemes[i].2;
+        i += 1;
+        saw_marker = true;
+        while i < graphemes.len() && graphemes[i].3 == " " {
+            cols += graphemes[i].2;
+            i += 1;
+        }
+    }
+
+    // Marcador de lista: "-"/"*"/"+" seguido de espaço, ou um ou mais
+    // dígitos seguidos de "."/")" e espaço — dentro ou fora de uma
+    // citação ("> - item").
+    if i < graphemes.len() {
+        let is_digit =
+            |s: &str| s.len() == 1 && s.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if is_digit(graphemes[i].3) {
+            let digits_start = i;
+            let mut j = i;
+            while j < graphemes.len() && is_digit(graphemes[j].3) {
+                j += 1;
+            }
+            if j < graphemes.len()
+                && matches!(graphemes[j].3, "." | ")")
+                && j + 1 < graphemes.len()
+                && graphemes[j + 1].3 == " "
+            {
+                for &(.., w, _) in &graphemes[digits_start..=j + 1] {
+                    cols += w;
+                }
+                saw_marker = true;
+            }
+        } else if matches!(graphemes[i].3, "-" | "*" | "+")
+            && i + 1 < graphemes.len()
+            && graphemes[i + 1].3 == " "
+        {
+            cols += graphemes[i].2 + graphemes[i + 1].2;
+            saw_marker = true;
+        }
+    }
+
+    saw_marker.then_some(cols)
+}
+
+/// Quantas colunas toda continuação desta linha deve reservar à
+/// esquerda — indentação pendurada de Markdown (§1 da ADR, só se
+/// `markdown`) se houver lista/citação, senão só a indentação normal
+/// (espaços/tabs). Travada bem abaixo de `width`, pra sempre sobrar
+/// pelo menos 1 coluna de conteúdo numa continuação, mesmo numa linha
+/// absurdamente indentada numa tela estreita.
+fn leading_indent_cols(
+    graphemes: &[(usize, usize, usize, &str)],
+    width: usize,
+    markdown: bool,
+) -> usize {
+    let cols = if markdown {
+        markdown_hanging_prefix_cols(graphemes).unwrap_or_else(|| plain_whitespace_cols(graphemes))
+    } else {
+        plain_whitespace_cols(graphemes)
+    };
     cols.min(width.saturating_sub(1))
 }
 
@@ -91,11 +173,14 @@ fn leading_indent_cols(graphemes: &[(usize, usize, usize, &str)], width: usize) 
 /// palavra maior que `width` quebra no caractere (item 2 do
 /// roadmap). `width` nunca é tratado como menor que 1. Uma linha
 /// vazia devolve um único segmento vazio (`start == end == 0`);
-/// nunca devolve uma lista vazia.
-pub fn wrap_line(text: &str, width: usize) -> Vec<VisualSegment> {
+/// nunca devolve uma lista vazia. `markdown` liga a indentação
+/// pendurada de lista/citação (`leading_indent_cols`) — só vale pra
+/// buffers Markdown (ADR 0011 §1); em qualquer outro, a indentação de
+/// uma continuação é só a indentação (espaços/tabs) da própria linha.
+pub fn wrap_line(text: &str, width: usize, markdown: bool) -> Vec<VisualSegment> {
     let width = width.max(1);
     let graphemes = graphemes_of(text);
-    let indent_cols = leading_indent_cols(&graphemes, width);
+    let indent_cols = leading_indent_cols(&graphemes, width, markdown);
 
     if graphemes.is_empty() {
         return vec![VisualSegment {
@@ -197,11 +282,25 @@ fn whole_line_segment(len_chars: usize) -> VisualSegment {
     }
 }
 
+/// Se `path` é um arquivo Markdown (`.md`/`.markdown`) — só esses
+/// buffers ganham a indentação pendurada de lista/citação
+/// (`markdown_hanging_prefix_cols`, ADR 0011 §1). `App::effective_wrap`
+/// usa a mesma extensão pra decidir `wrap = "auto"`, mas esse também
+/// liga em `.txt`, que não ganha indentação pendurada — os dois
+/// nunca podem ser a mesma checagem.
+pub fn is_markdown(path: Option<&std::path::Path>) -> bool {
+    matches!(
+        path.and_then(|p| p.extension()).and_then(|e| e.to_str()),
+        Some("md") | Some("markdown")
+    )
+}
+
 /// Os segmentos visuais da linha lógica `line` — `wrap_line` de
 /// verdade se `wrap`, ou [`whole_line_segment`] (um segmento só, a
-/// linha inteira) se não. Único lugar que decide entre os dois,
-/// usado por toda função deste módulo que precisa de "os segmentos
-/// de uma linha" — nunca duplicado.
+/// linha inteira) se não. Único lugar que decide entre os dois, e
+/// entre indentação pendurada ou não (`is_markdown`, a partir do
+/// caminho do próprio documento) — usado por toda função deste
+/// módulo que precisa de "os segmentos de uma linha", nunca duplicado.
 pub fn segments_for_line(
     document: &Document,
     wrap: bool,
@@ -209,7 +308,7 @@ pub fn segments_for_line(
     line: usize,
 ) -> Vec<VisualSegment> {
     if wrap {
-        wrap_line(&document.line(line), width)
+        wrap_line(&document.line(line), width, is_markdown(document.path()))
     } else {
         vec![whole_line_segment(document.line(line).chars().count())]
     }
@@ -219,6 +318,18 @@ pub fn segments_for_line(
 /// (relativo ao início da linha) cai — o último, se `local_char` for
 /// o fim da linha (cursor depois do último caractere, posição
 /// válida). `segments` nunca está vazio (ver `wrap_line`).
+///
+/// Um espaço descartado na quebra (`wrap_line`, o que não cabe e não
+/// pertence a nenhum segmento — fica numa lacuna entre o fim de um e
+/// o início do próximo) cai, por esta busca, no segmento **seguinte**
+/// (`local_char < s.end_char` já é verdade pra ele, mesmo que
+/// `local_char` seja menor que `s.start_char` também) — decisão
+/// deliberada, documentada na ADR 0011 §2: o cursor sentado nesse
+/// espaço aparece no início da próxima linha visual, nunca além do
+/// fim da anterior. `Document::visual_width_between` cobre o resto:
+/// chamada com `from` (início do segmento seguinte) maior que `to`
+/// (a posição real, mais atrás), devolve `0` em vez de um resultado
+/// sem sentido — é o que posiciona o cursor bem no início dele.
 pub fn segment_index_for_char(segments: &[VisualSegment], local_char: usize) -> usize {
     segments
         .iter()
@@ -379,7 +490,7 @@ mod tests {
 
     #[test]
     fn linha_vazia_e_um_segmento_so_vazio() {
-        let segments = wrap_line("", 10);
+        let segments = wrap_line("", 10, false);
         assert_eq!(segments.len(), 1);
         assert_eq!(
             segments[0],
@@ -394,7 +505,7 @@ mod tests {
 
     #[test]
     fn linha_que_cabe_inteira_e_um_segmento_so() {
-        let segments = wrap_line("ola mundo", 20);
+        let segments = wrap_line("ola mundo", 20, false);
         assert_eq!(segments.len(), 1);
         assert_eq!(texts(&segments, "ola mundo"), vec!["ola mundo"]);
     }
@@ -402,14 +513,14 @@ mod tests {
     #[test]
     fn linha_que_termina_exatamente_na_largura_nao_quebra() {
         // "ola mundo" tem 9 caracteres.
-        let segments = wrap_line("ola mundo", 9);
+        let segments = wrap_line("ola mundo", 9, false);
         assert_eq!(segments.len(), 1);
     }
 
     #[test]
     fn quebra_no_espaco_mais_proximo_do_limite() {
         let line = "ola mundo cruel";
-        let segments = wrap_line(line, 9);
+        let segments = wrap_line(line, 9, false);
         assert_eq!(texts(&segments, line), vec!["ola mundo", "cruel"]);
         assert!(segments[0].is_first);
         assert!(!segments[1].is_first);
@@ -418,16 +529,17 @@ mod tests {
     #[test]
     fn palavra_maior_que_a_largura_quebra_no_caractere() {
         let line = "abcdefghijklmnop";
-        let segments = wrap_line(line, 5);
+        let segments = wrap_line(line, 5, false);
         assert_eq!(texts(&segments, line), vec!["abcde", "fghij", "klmno", "p"]);
     }
 
     #[test]
     fn indentacao_se_repete_nas_continuacoes_e_reduz_a_largura_disponivel() {
-        // 4 espaços de indentação (lista de Markdown), largura 10 —
-        // a continuação só tem 6 colunas de conteúdo.
+        // Sem markdown (`false`): só os 4 espaços de indentação
+        // contam, o "- " não é reconhecido como marcador — largura
+        // 10, a continuação tem 6 colunas de conteúdo.
         let line = "    - item muito longo que quebra";
-        let segments = wrap_line(line, 10);
+        let segments = wrap_line(line, 10, false);
         assert!(segments.len() > 1);
         for s in &segments {
             assert_eq!(s.indent_cols, 4);
@@ -438,17 +550,106 @@ mod tests {
         }
     }
 
+    /// Indentação pendurada de Markdown (ADR 0011 §1): a largura do
+    /// prefixo reconhecido em `line` deveria ser `indent_cols` em
+    /// toda continuação — nunca o marcador repetido, só a largura
+    /// dele como recuo.
+    fn assert_hanging_indent(
+        line: &str,
+        width: usize,
+        expected_indent: usize,
+    ) -> Vec<VisualSegment> {
+        let segments = wrap_line(line, width, true);
+        assert!(
+            segments.len() > 1,
+            "a linha deveria quebrar em mais de um segmento: {line:?}"
+        );
+        for s in &segments {
+            assert_eq!(
+                s.indent_cols, expected_indent,
+                "indent_cols errado pra {line:?}: {s:?}"
+            );
+        }
+        segments
+    }
+
+    #[test]
+    fn markdown_lista_com_marcador_de_asterisco_ou_traco() {
+        for marker in ["- ", "* ", "+ "] {
+            let line = format!("{marker}item de lista bem longo que precisa quebrar a linha");
+            // Largura do marcador ("- ", "* ", "+ ") é sempre 2.
+            assert_hanging_indent(&line, 15, 2);
+        }
+    }
+
+    #[test]
+    fn markdown_lista_numerada() {
+        for marker in ["1. ", "9) ", "12. "] {
+            let line = format!("{marker}item de lista numerada bem longo que precisa quebrar");
+            assert_hanging_indent(&line, 15, marker.chars().count());
+        }
+    }
+
+    #[test]
+    fn markdown_citacao() {
+        let line = "> uma citação bem longa que precisa quebrar em mais de uma linha";
+        // "> " tem largura 2.
+        assert_hanging_indent(line, 15, 2);
+    }
+
+    #[test]
+    fn markdown_citacao_aninhada() {
+        let line = "> > uma citação aninhada bem longa que precisa quebrar a linha";
+        // "> > " tem largura 4.
+        assert_hanging_indent(line, 15, 4);
+    }
+
+    #[test]
+    fn markdown_lista_dentro_de_citacao() {
+        let line = "> - um item de lista dentro de uma citação, bem longo";
+        // "> - " tem largura 4.
+        assert_hanging_indent(line, 15, 4);
+    }
+
+    #[test]
+    fn markdown_sem_lista_nem_citacao_usa_so_a_indentacao_normal() {
+        // Um parágrafo comum, só com indentação de espaços — a
+        // detecção de marcador não encontra nada, cai no mesmo
+        // comportamento de antes (só a largura dos espaços).
+        let line = "  texto comum, indentado, bem longo pra precisar quebrar a linha";
+        assert_hanging_indent(line, 15, 2);
+    }
+
+    #[test]
+    fn markdown_trava_a_indentacao_bem_abaixo_da_largura() {
+        // Marcador mais largo que a tela — ainda sobra pelo menos 1
+        // coluna de conteúdo na continuação (mesma trava de antes).
+        let segments = wrap_line(
+            "1234567890. item bem longo que quebra a linha toda",
+            5,
+            true,
+        );
+        assert!(segments.len() > 1);
+        for s in &segments {
+            assert!(
+                s.indent_cols < 5,
+                "indent_cols {} >= largura 5",
+                s.indent_cols
+            );
+        }
+    }
+
     #[test]
     fn caractere_largo_cjk_conta_duas_colunas() {
         let line = "a猫b猫c"; // 猫 = largura 2
-        let segments = wrap_line(line, 3);
+        let segments = wrap_line(line, 3, false);
         // a(1) 猫(2) = 3 -> cabe; mais nada cabe (b seria 4).
         assert_eq!(texts(&segments, line), vec!["a猫", "b猫", "c"]);
     }
 
     #[test]
     fn segment_index_for_char_acha_o_segmento_certo_inclusive_no_fim() {
-        let segments = wrap_line("abcdefghijklmnop", 5);
+        let segments = wrap_line("abcdefghijklmnop", 5, false);
         assert_eq!(segment_index_for_char(&segments, 0), 0);
         assert_eq!(segment_index_for_char(&segments, 4), 0);
         assert_eq!(segment_index_for_char(&segments, 5), 1);
@@ -471,7 +672,7 @@ mod tests {
             width,
             last.logical_line,
             segment_index_for_char(
-                &wrap_line(&document.line(last.logical_line), width),
+                &wrap_line(&document.line(last.logical_line), width, false),
                 last.segment.start_char,
             ),
             rows.len(),

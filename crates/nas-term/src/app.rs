@@ -713,14 +713,19 @@ impl App {
         match self.config.wrap {
             nas_config::WrapOption::On => true,
             nas_config::WrapOption::Off => false,
-            nas_config::WrapOption::Auto => matches!(
-                buffer
-                    .document
-                    .path()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str()),
-                Some("md") | Some("markdown") | Some("txt")
-            ),
+            // `.txt` também liga (mas nunca ganha indentação
+            // pendurada — isso é só pra Markdown, `wrap::is_markdown`).
+            nas_config::WrapOption::Auto => {
+                crate::wrap::is_markdown(buffer.document.path())
+                    || matches!(
+                        buffer
+                            .document
+                            .path()
+                            .and_then(|p| p.extension())
+                            .and_then(|e| e.to_str()),
+                        Some("txt")
+                    )
+            }
         }
     }
 
@@ -1203,7 +1208,7 @@ impl App {
         let cursor_global = buffer.document.cursor_offset();
         let line_start = buffer.document.line_start_offset(position.line);
         let local_char = cursor_global - line_start;
-        let segments = crate::wrap::wrap_line(&buffer.document.line(position.line), width);
+        let segments = crate::wrap::segments_for_line(&buffer.document, true, width, position.line);
         let seg_idx = crate::wrap::segment_index_for_char(&segments, local_char);
         let seg = segments[seg_idx];
         let local_visual = buffer
@@ -1245,8 +1250,8 @@ impl App {
             position.line - 1
         };
 
-        let target_text = buffer.document.line(target_line).into_owned();
-        let target_segments = crate::wrap::wrap_line(&target_text, width);
+        let target_segments =
+            crate::wrap::segments_for_line(&buffer.document, true, width, target_line);
         let target_seg = if forward {
             target_segments[0]
         } else {
@@ -1830,7 +1835,7 @@ impl App {
         let cursor_global = buffer.document.cursor_offset();
         let line_start = buffer.document.line_start_offset(position.line);
         let local_char = cursor_global - line_start;
-        let segments = crate::wrap::wrap_line(&buffer.document.line(position.line), width);
+        let segments = crate::wrap::segments_for_line(&buffer.document, true, width, position.line);
         let cursor_sub = crate::wrap::segment_index_for_char(&segments, local_char);
 
         let anchor_start =
