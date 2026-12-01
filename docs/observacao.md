@@ -1,0 +1,118 @@
+# Observação de agentes no nas
+
+Referência de `nas hook` — a decisão está em
+`docs/decisions/0009-integracao-por-observacao.md` (§4, §5); este
+documento é só como configurar o que já existe e como conferir que
+está funcionando, não as razões por trás.
+
+**Nesta etapa (PR 1 de 2)**: só o Claude Code tem adaptador, só os
+três eventos abaixo, e só os níveis de certeza "confirmada" e
+"desconhecida" (ADR 0009 §4 — "inferida" fica para depois). `nas
+hooks install`, que grava a configuração abaixo automaticamente, é o
+PR 2 — por enquanto, configure à mão.
+
+## Configurando os hooks à mão
+
+Os hooks são configurados numa chave `hooks` dentro de
+`.claude/settings.local.json` (pessoal, fora do Git — recomendado) ou
+`.claude/settings.json` (versionado; só se você quiser que todo mundo
+que clonar o projeto tenha a observação, e souber que o hook vai
+falhar silenciosamente — nunca bloqueando a edição, ver "falhar
+aberto" abaixo — em qualquer máquina sem `nas` no mesmo caminho).
+
+Descubra o caminho absoluto do binário instalado nesta máquina:
+
+```sh
+which nas
+```
+
+E grave os três eventos **juntos** em `.claude/settings.local.json`
+(crie o arquivo se ainda não existir), substituindo
+`/caminho/para/nas` pelo que `which nas` imprimiu:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/caminho/para/nas hook session-start" }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "/caminho/para/nas hook pre-tool-use" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "/caminho/para/nas hook post-tool-use" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+**Instale os três juntos, nunca só `PostToolUse` sozinho** — sem o
+`PreToolUse` correspondente, toda edição do agente perde o "antes"
+que confirma a autoria e cai para desconhecida (ADR 0009 §5).
+
+Nenhum dos dois arquivos de configuração acima é o mesmo que
+`~/.claude/settings.json` (fora do projeto, instalação pessoal
+"sempre, em todo projeto") — essa terceira opção está fora do escopo
+desta etapa.
+
+## O que cada evento faz
+
+- **`SessionStart`**: cria o checkpoint "antes da sessão de
+  claude-code" — o mesmo que `Ctrl+t v` usa como "antes" padrão na
+  revisão (ADR 0008 §1). Idempotente por sessão: retomar a mesma
+  sessão não duplica o checkpoint.
+- **`PreToolUse`**/**`PostToolUse`** (`Edit`, `Write`, `MultiEdit`,
+  `NotebookEdit`): o par confirma a autoria de uma edição do agente —
+  o conteúdo de antes (capturado no `PreToolUse`) e o de depois (lido
+  no `PostToolUse`) bracketam exatamente a mudança, pelo mesmo
+  `tool_use_id` nos dois. Sem o par completo, a mudança cai para
+  `Author::External`, desconhecida — nunca atribuída ao agente sem
+  essa prova (ADR 0009 §4).
+
+## Falhar aberto e rápido
+
+`nas hook` nunca impede uma edição do agente: sempre termina com
+código de saída 0, nada no stdout, e espera a trava do histórico só
+por um tempo curto antes de desistir (a mudança cai para desconhecida
+nesse caso, como qualquer par incompleto). Erros só vão para o log de
+arquivo que `nas-term`/`nas --mcp` já usam (nunca para a tela, nunca
+para o stdout do hook) — ver o caminho impresso por `nas` ao abrir, ou
+`~/.local/state/nas/` se precisar achar o log fora de uma sessão
+aberta.
+
+## Lista de verificação manual (com uma sessão real do Claude Code)
+
+1. Instale os três hooks (acima) num projeto de teste, com `nas` já
+   compilado (`cargo build --release`, usando o caminho do binário
+   resultante).
+2. Abra uma sessão do Claude Code nesse projeto e peça para ele editar
+   (ou criar) um arquivo de texto qualquer — qualquer pedido que use
+   `Edit`/`Write` serve.
+3. Abra `nas` no mesmo projeto, abra o arquivo que o agente tocou, e
+   pressione `Ctrl+t a` — a edição do agente deve aparecer na lista,
+   com o autor `IA (claude-code, sessão <algo>)` e o nível
+   `[confirmada]` ao lado.
+4. Pressione `Ctrl+t v` para abrir a revisão — o cabeçalho do trecho
+   editado pelo agente deve mostrar a mesma autoria confirmada.
+5. Peça para o agente editar o mesmo arquivo de novo; entre as duas
+   edições, mude o arquivo você mesmo por fora do Claude Code (por
+   exemplo, com `echo texto >> arquivo` no terminal). A edição do meio
+   deve aparecer em `Ctrl+t a` como `externo`, com o nível
+   `[desconhecida]` — nunca como `IA`.
+6. `Ctrl+t r` com o id do checkpoint "antes da sessão de claude-code"
+   (visível em `Ctrl+t l`) deve desfazer o que o agente fez na
+   sessão.

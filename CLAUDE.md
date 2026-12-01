@@ -8,16 +8,23 @@ Editor de texto de terminal em que a IA é um usuário de primeira classe: ela
 entende, usa e reescreve o próprio editor, com cada mudança tipada, permitida
 e reversível. Ver `README.md` para os quatro pilares e o roadmap completo.
 
-**Marco atual: fase 3 — "a IA trabalha pelo nas"
-(`docs/decisions/0006-ia-trabalha-pelo-nas.md`), em andamento pelas etapas
-3a-3f da própria ADR.** O marco 1 (editor básico + modal do nas-keys) e a
-fase 2 (histórico com autoria, `docs/decisions/0005`) estão prontos. A ADR
-0006 inverteu a ordem original do roteiro abaixo: um registro de comandos
-nativo em Rust (`nas-commands`) e um servidor MCP chegam antes de qualquer
-Lisp/Steel embutido — ver a ADR pelo porquê. Não adiante trabalho de Lisp
-embutido ou ACP (ambos adiados, não cancelados, pela própria ADR 0006)
-enquanto a fase 3 não estiver pronta, a menos que uma ADR própria decida o
-contrário.
+**Marco atual: "observação de agentes"
+(`docs/decisions/0009-integracao-por-observacao.md`).** A fase 3 — "a IA
+trabalha pelo nas" (`docs/decisions/0006-ia-trabalha-pelo-nas.md`), etapas
+3a-3f — terminou no ponto de decisão que a própria ADR 0006 §7 previa: o
+benchmark comparativo não justificou o `nas-mcp` como caminho obrigatório de
+edição da IA (ADR 0009, "Contexto"). A ADR 0009 pivota a integração
+principal pra **observação**: `nas hook` (`nas-term`, mais
+`nas_history::Evidence`/`hook_pending` em `nas-history`) registra autoria,
+checkpoint de sessão e alimenta a revisão a partir dos hooks do Claude Code,
+sem exigir que o agente troque de ferramenta — ver `docs/observacao.md`. O
+`nas-mcp` continua existindo, desligado por padrão, como capacidade opcional
+(ADR 0009 §3); não é trabalho perdido, mas deixa de ser o que este projeto
+investe em melhorar a seguir. Marco 1 (editor básico + modal do nas-keys) e
+fase 2 (histórico com autoria, `docs/decisions/0005`) continuam prontos. Não
+adiante trabalho de Lisp embutido ou ACP (ambos adiados, não cancelados,
+pela ADR 0006, revisão da própria urgência deles na ADR 0009) a menos que
+uma ADR própria decida o contrário.
 
 ## Decisões fixas (não reabrir sem discutir)
 
@@ -54,10 +61,10 @@ contrário.
 
 ```
 crates/
-  nas-term/      # binário: interface ratatui/crossterm, loop de eventos
+  nas-term/      # binário: interface ratatui/crossterm, loop de eventos; nas hook (ADR 0009 §5)
   nas-editor/    # estado do editor: documentos, cursores, transações (usa helix-core)
   nas-keys/      # máquina de estados modal e tradução de layout
-  nas-history/   # histórico com autoria, journal, checkpoints (ADR 0005)
+  nas-history/   # histórico com autoria, journal, checkpoints (ADR 0005); nível de evidência (ADR 0009 §4)
   nas-commands/  # registro de comandos tipados — nome, args, efeito (ADR 0006 §1)
   nas-config/    # configuração em camadas: config.toml, keymap.toml (ADR 0007)
   nas-mcp/       # adaptador MCP (rmcp isolado) sobre nas-commands; nas --mcp (ADR 0006 §3)
