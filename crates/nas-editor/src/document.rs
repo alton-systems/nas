@@ -171,14 +171,22 @@ pub struct Document {
     /// chamado de propósito depois do aviso). Enquanto `true`, quem
     /// chama (`nas-term`) não deve salvar por cima sem perguntar.
     external_change_pending: bool,
-    /// O último [`TextChange`] que passou por `apply()`/`undo()`,
-    /// ainda não consumido — `take_pending_change` o devolve e
-    /// limpa. Existe pra quem destaca sintaxe (`nas-term`, sobre
-    /// `nas_syntax::Highlighter`) saber exatamente o que uma edição
-    /// confirmada mudou, sem ter que diferenciar o texto inteiro
-    /// antes/depois a cada tecla — ver
-    /// docs/decisions/0010-destaque-de-sintaxe.md.
-    pending_change: Option<TextChange>,
+    /// Toda [`TextChange`] que passou por `apply()`/`undo()` desde a
+    /// última `take_pending_changes()`, **em ordem** — uma fila, não
+    /// um único valor: quem chama (`nas-term`) pode deixar passar
+    /// mais de uma edição entre duas sincronizações (ex.: duas
+    /// `replace_all` num buffer que não é o ativo, antes do próximo
+    /// frame desenhar) e precisa de todas, não só a última, pra
+    /// manter o destaque de sintaxe (`nas_syntax::Highlighter`)
+    /// correto — ver docs/decisions/0010-destaque-de-sintaxe.md e a
+    /// revisão do PR #47 (perda de edição com `Option` em vez de
+    /// fila). `revision` é o contador de quantas edições este
+    /// `Document` já sofreu — cresce 1 a cada `TextChange` empilhado
+    /// aqui, nunca reiniciado por `take_pending_changes`, pra quem
+    /// consome poder confirmar que não perdeu nenhuma no caminho
+    /// (`revision_antes + mudanças.len() == revision_depois`).
+    pending_changes: Vec<TextChange>,
+    revision: u64,
 }
 
 impl Document {
@@ -196,7 +204,8 @@ impl Document {
             disk_len: None,
             disk_snapshot: None,
             external_change_pending: false,
-            pending_change: None,
+            pending_changes: Vec::new(),
+            revision: 0,
         }
     }
 
@@ -239,7 +248,8 @@ impl Document {
             disk_len,
             disk_snapshot,
             external_change_pending: false,
-            pending_change: None,
+            pending_changes: Vec::new(),
+            revision: 0,
         })
     }
 
@@ -377,14 +387,26 @@ impl Document {
         self.rope.to_string()
     }
 
-    /// O último [`TextChange`] confirmado (por `apply()`/`undo()`)
-    /// ainda não consumido — `None` se nada mudou desde a última
-    /// chamada. Pensado pra `nas-term` manter um
-    /// `nas_syntax::Highlighter` por buffer em sincronia a cada
-    /// edição, sem reanalisar o arquivo inteiro — ver
-    /// docs/decisions/0010-destaque-de-sintaxe.md.
-    pub fn take_pending_change(&mut self) -> Option<TextChange> {
-        self.pending_change.take()
+    /// Toda [`TextChange`] confirmada (por `apply()`/`undo()`) desde
+    /// a última chamada, **em ordem** — vazio se nada mudou. Pensado
+    /// pra `nas-term` manter um `nas_syntax::Highlighter` por buffer
+    /// em sincronia, sem reanalisar o arquivo inteiro a cada edição —
+    /// ver docs/decisions/0010-destaque-de-sintaxe.md. Sempre as
+    /// drena todas, mesmo que quem chame só tenha olhado um buffer
+    /// que não é o ativo depois de várias edições — nunca perde a
+    /// mais antiga pra guardar só a mais recente.
+    pub fn take_pending_changes(&mut self) -> Vec<TextChange> {
+        std::mem::take(&mut self.pending_changes)
+    }
+
+    /// Quantas edições este `Document` já sofreu (via `apply()`/
+    /// `undo()`) desde que foi criado — nunca reiniciado por
+    /// `take_pending_changes`. Quem consome a fila pode comparar
+    /// `revision_antes + mudanças.len()` contra o valor atual pra
+    /// confirmar que sincronizou tudo, nunca perdendo uma edição no
+    /// meio (ver o campo `revision`).
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// O deslocamento em bytes do caractere `idx` — `nas_editor`
@@ -826,7 +848,9 @@ impl Document {
     }
 
     fn apply(&mut self, transaction: Transaction, original: history::State) {
-        self.pending_change = Some(describe_transaction(&original.doc, &transaction));
+        self.pending_changes
+            .push(describe_transaction(&original.doc, &transaction));
+        self.revision += 1;
         transaction.apply(&mut self.rope);
         self.history.commit_revision(&transaction, &original);
         self.modified = true;
@@ -896,7 +920,8 @@ impl Document {
     pub fn undo(&mut self) -> Option<TextChange> {
         let inversion = self.history.undo()?;
         let change = describe_transaction(&self.rope, inversion);
-        self.pending_change = Some(change.clone());
+        self.pending_changes.push(change.clone());
+        self.revision += 1;
         inversion.apply(&mut self.rope);
         self.cursor = self.cursor.min(self.rope.len_chars());
         self.modified = true;
@@ -1037,30 +1062,53 @@ mod tests {
     }
 
     #[test]
-    fn pending_change_reflete_cada_edicao_e_e_consumido_uma_vez() {
+    fn pending_changes_refletem_cada_edicao_e_sao_consumidas_de_uma_vez() {
         let mut doc = Document::empty();
-        assert!(doc.take_pending_change().is_none());
+        assert!(doc.take_pending_changes().is_empty());
+        assert_eq!(doc.revision(), 0);
 
         doc.insert_char('a');
-        let change = doc
-            .take_pending_change()
-            .expect("insert_char deveria gerar uma mudança");
-        assert_eq!((change.from, change.to), (0, 0));
-        assert_eq!(change.inserted, "a");
+        let changes = doc.take_pending_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].from, changes[0].to), (0, 0));
+        assert_eq!(changes[0].inserted, "a");
+        assert_eq!(doc.revision(), 1);
         // consumida — não aparece de novo sem outra edição.
-        assert!(doc.take_pending_change().is_none());
+        assert!(doc.take_pending_changes().is_empty());
 
         doc.delete_backward();
-        let change = doc
-            .take_pending_change()
-            .expect("delete_backward deveria gerar uma mudança");
-        assert_eq!(change.removed, "a");
+        let changes = doc.take_pending_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].removed, "a");
+        assert_eq!(doc.revision(), 2);
 
         doc.undo();
-        assert!(
-            doc.take_pending_change().is_some(),
+        assert_eq!(
+            doc.take_pending_changes().len(),
+            1,
             "undo também deveria deixar uma mudança pendente"
         );
+        assert_eq!(doc.revision(), 3);
+    }
+
+    #[test]
+    fn pending_changes_acumula_mais_de_uma_edicao_sem_perder_nenhuma() {
+        // A revisão do PR #47: duas edições antes de uma sincronização
+        // (ex.: um buffer de fundo recebendo duas `replace_all` antes
+        // do próximo frame) não podem perder a primeira — `Option`
+        // (versão anterior) sobrescrevia; `Vec` acumula as duas, em
+        // ordem.
+        let mut doc = Document::empty();
+        doc.insert_char('a');
+        doc.insert_char('b');
+        doc.insert_char('c');
+
+        let changes = doc.take_pending_changes();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].inserted, "a");
+        assert_eq!(changes[1].inserted, "b");
+        assert_eq!(changes[2].inserted, "c");
+        assert_eq!(doc.revision(), 3);
     }
 
     #[test]
