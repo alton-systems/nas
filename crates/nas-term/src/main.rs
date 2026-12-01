@@ -122,21 +122,27 @@ async fn main() -> io::Result<()> {
     let project_root = project.as_ref().map(|(p, _)| p.root().to_path_buf());
     let user_config_dir = nas_config::user_config_dir().ok();
 
-    let (config, keymap, startup_message) = if no_config {
-        (nas_config::Config::default(), None, None)
+    let (config, theme, keymap, startup_message) = if no_config {
+        (
+            nas_config::Config::default(),
+            nas_config::Theme::default(),
+            None,
+            None,
+        )
     } else {
         match nas_config::load(user_config_dir.as_deref(), project_root.as_deref()) {
             Ok(loaded) => {
                 let message = (!loaded.warnings.is_empty()).then(|| {
                     format!(
-                        "Aviso(s) na configuração do projeto, ignorada — {}",
+                        "Aviso(s) na configuração — {}",
                         nas_config::format_errors(&loaded.warnings)
                     )
                 });
-                (loaded.config, Some(loaded.keymap), message)
+                (loaded.config, loaded.theme, Some(loaded.keymap), message)
             }
             Err(errors) => (
                 nas_config::Config::default(),
+                nas_config::Theme::default(),
                 None,
                 Some(format!(
                     "Configuração inválida, usando o padrão — {}",
@@ -149,6 +155,7 @@ async fn main() -> io::Result<()> {
     let layout = keyboard_layout(config.keyboard_layout);
     let mut app = App::with_layout(open_document_from_args()?, layout);
     app.attach_history(history);
+    app.attach_theme(theme);
     if no_config {
         app.attach_config(config, None, None);
     } else {
@@ -208,8 +215,15 @@ fn check_config() -> io::Result<()> {
     let project_root = discover_project().map(|(project, _)| project.root().to_path_buf());
     let user_config_dir = nas_config::user_config_dir().ok();
     match nas_config::load(user_config_dir.as_deref(), project_root.as_deref()) {
-        Ok(_) => {
+        Ok(loaded) => {
             println!("Configuração válida.");
+            // Avisos (ex.: tema usando uma cor reservada de estado —
+            // docs/decisions/0010-destaque-de-sintaxe.md §4) nunca
+            // tornam a configuração inválida — por isso continuam
+            // separados de `Err` abaixo, e o código de saída fica 0.
+            if !loaded.warnings.is_empty() {
+                println!("{}", nas_config::format_errors(&loaded.warnings));
+            }
             Ok(())
         }
         Err(errors) => {

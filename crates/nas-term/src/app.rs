@@ -60,26 +60,46 @@ pub struct Buffer {
     /// agir); `Ctrl+b`/`Ctrl+k`/`Ctrl+q` continuam normais, porque
     /// este buffer nunca tem alteração não salva pra perguntar sobre.
     pub read_only: bool,
+    /// Destaque de sintaxe deste buffer
+    /// (docs/decisions/0010-destaque-de-sintaxe.md) — sempre
+    /// construído e mantido em sincronia a cada edição
+    /// (`App::sync_highlighter`), mesmo com a opção `syntax`
+    /// desligada: é `ui::draw_content` quem decide, a cada frame, se
+    /// chama `highlights()` ou não — reconstruir o destacador do zero
+    /// a cada vez que a opção for religada seria mais caro do que só
+    /// deixar de consultá-lo enquanto ela estiver desligada.
+    pub highlighter: nas_syntax::Highlighter,
 }
 
 impl Buffer {
     fn new(document: Document) -> Self {
+        let highlighter = highlighter_for(&document);
         Self {
             document,
             scroll_top: 0,
             scroll_left: 0,
             read_only: false,
+            highlighter,
         }
     }
 
     fn new_read_only(document: Document) -> Self {
+        let highlighter = highlighter_for(&document);
         Self {
             document,
             scroll_top: 0,
             scroll_left: 0,
             read_only: true,
+            highlighter,
         }
     }
+}
+
+/// Constrói o destacador inicial de um documento recém-aberto — ver
+/// `Buffer::highlighter`. Sempre `enabled: true`: a opção `syntax`
+/// (nas-config) é decidida na hora de desenhar, não aqui.
+fn highlighter_for(document: &Document) -> nas_syntax::Highlighter {
+    nas_syntax::Highlighter::new(document.path(), true, &document.full_text())
 }
 
 /// O que uma linha de entrada está pedindo.
@@ -274,9 +294,14 @@ pub struct App {
     /// desta etapa. `ui::draw` lê `line_numbers`; `apply_action` lê
     /// `tab_width`/`indent_with_spaces` ao tratar `Tab`.
     config: nas_config::Config,
-    /// Os caminhos de `config.toml`/`keymap.toml` (usuário e
-    /// projeto) que, se salvos de dentro do nas, disparam um
-    /// recarregamento automático — ver `reload_config_if_relevant`.
+    /// O tema de destaque de sintaxe resolvido (ADR 0010) — `Default`
+    /// (tema "console" embutido) sem nenhum `theme.toml`, exatamente
+    /// como `config`. `ui::draw_content` lê daqui pra colorir cada
+    /// `nas_syntax::Scope`.
+    theme: nas_config::Theme,
+    /// Os caminhos de `config.toml`/`keymap.toml`/`theme.toml`
+    /// (usuário e projeto) que, se salvos de dentro do nas, disparam
+    /// um recarregamento automático — ver `reload_config_if_relevant`.
     /// `None` quando `main.rs` não ligou nenhuma configuração
     /// (como em todos os testes deste módulo).
     config_paths: Option<ConfigPaths>,
@@ -329,6 +354,7 @@ impl App {
             palette: None,
             recent_commands: Vec::new(),
             config: nas_config::Config::default(),
+            theme: nas_config::Theme::default(),
             config_paths: None,
             review: None,
             review_picker: None,
@@ -355,6 +381,19 @@ impl App {
 
     pub fn config(&self) -> &nas_config::Config {
         &self.config
+    }
+
+    /// Liga o tema já carregado (ADR 0010) — método próprio, não um
+    /// parâmetro extra de `attach_config`, pra não obrigar os
+    /// chamadores (e os testes) que só se importam com `Config` a
+    /// passar um tema junto. Sem chamar isto, vale `Theme::default()`
+    /// (tema "console" embutido).
+    pub fn attach_theme(&mut self, theme: nas_config::Theme) {
+        self.theme = theme;
+    }
+
+    pub fn theme(&self) -> &nas_config::Theme {
+        &self.theme
     }
 
     /// Mostra uma mensagem na echo area já na abertura (ADR 0007 §3:
@@ -384,6 +423,7 @@ impl App {
         let is_config_file = [
             paths.user_dir.as_ref().map(|dir| dir.join("config.toml")),
             paths.user_dir.as_ref().map(|dir| dir.join("keymap.toml")),
+            paths.user_dir.as_ref().map(|dir| dir.join("theme.toml")),
             paths
                 .project_root
                 .as_ref()
@@ -400,6 +440,7 @@ impl App {
         match nas_config::load(paths.user_dir.as_deref(), paths.project_root.as_deref()) {
             Ok(loaded) => {
                 self.config = loaded.config;
+                self.theme = loaded.theme;
                 self.modal.set_keymap(loaded.keymap);
                 // `keyboard_layout` precisa do mesmo tratamento que
                 // na abertura (`NAS_KEYBOARD_LAYOUT` continua
@@ -465,6 +506,42 @@ impl App {
 
     pub fn document_mut(&mut self) -> &mut Document {
         &mut self.buffers[self.active].document
+    }
+
+    /// Destacador de sintaxe do buffer ativo (docs/decisions/0010) —
+    /// `ui::draw_content` lê daqui a cada frame; nunca sabe de
+    /// `Document::take_pending_change` (ver `sync_highlighter`).
+    pub fn highlighter(&self) -> &nas_syntax::Highlighter {
+        &self.buffers[self.active].highlighter
+    }
+
+    /// Alimenta o destacador do buffer ativo com a última edição
+    /// confirmada, se houver uma — chamado uma vez por frame
+    /// (`ui::draw`, antes de qualquer coisa ser desenhada), nunca a
+    /// cada tecla direto: nem toda tecla chega a desenhar
+    /// (overlay/paleta/prompt ativos engolem algumas), e só a edição
+    /// que de fato chega à tela precisa manter a árvore incremental
+    /// atualizada.
+    pub fn sync_highlighter(&mut self) {
+        let buffer = &mut self.buffers[self.active];
+        let Some(change) = buffer.document.take_pending_change() else {
+            return;
+        };
+        // O prefixo até `change.from` é idêntico antes e depois da
+        // edição (é onde ela começa) — por isso dá pra calcular
+        // ponto/byte no rope *depois* da mudança (o único que ainda
+        // existe) e valer pra antes também.
+        let start_byte = buffer.document.char_to_byte(change.from) as u32;
+        let line = buffer.document.char_to_line(change.from) as u32;
+        let line_byte = buffer.document.line_to_byte(line as usize) as u32;
+        let edit = nas_syntax::Edit {
+            start_byte,
+            start_point: (line, start_byte - line_byte),
+            removed: &change.removed,
+            inserted: &change.inserted,
+        };
+        let new_source = buffer.document.full_text();
+        buffer.highlighter.apply_edit(&edit, &new_source);
     }
 
     pub fn scroll_top(&self) -> usize {
@@ -6126,6 +6203,56 @@ mod tests {
             "",
             "um só 'u' deveria desfazer os quatro espaços de uma vez"
         );
+    }
+
+    #[test]
+    fn edicao_confirmada_atualiza_o_destaque_do_buffer_ativo() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("a.rs");
+        fs::write(&path, "fn main() { let x = 1; }\n").unwrap();
+
+        let mut app = App::with_layout(Document::open(&path).expect("abrir a.rs"), Layout::Qwerty);
+
+        let before = app.document().full_text();
+        let digit = before.find('1').expect("o '1' inicial");
+        app.document_mut().replace_region(digit, digit + 1, "42");
+        // `App::sync_highlighter` normalmente roda dentro de `ui::draw`
+        // (uma vez por frame) — chamado direto aqui porque este teste
+        // não desenha tela nenhuma.
+        app.sync_highlighter();
+
+        let after = app.document().full_text();
+        let forty_two = after.find("42").expect("o '42' depois da edição") as u32;
+        let spans = app.highlighter().highlights(&after, 0..after.len() as u32);
+        assert!(
+            spans
+                .iter()
+                .any(|h| h.start_byte == forty_two && h.scope == nas_syntax::Scope::Number),
+            "destaque deveria acompanhar a edição sem reabrir o arquivo: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn salvar_theme_toml_recarrega_o_tema() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let theme_path = dir.path().join("theme.toml");
+
+        let mut app = App::with_layout(
+            Document::open(&theme_path).expect("abrir theme.toml"),
+            Layout::Qwerty,
+        );
+        app.attach_config(
+            nas_config::Config::default(),
+            Some(dir.path().to_path_buf()),
+            None,
+        );
+        app.attach_theme(nas_config::Theme::default());
+
+        app.document_mut()
+            .replace_all("[comment]\nfg = \"#112233\"\n");
+        app.handle_key(ctrl_key(KeyCode::Char('s')));
+
+        assert_eq!(app.theme().style("comment").fg, Some((0x11, 0x22, 0x33)));
     }
 
     #[test]
