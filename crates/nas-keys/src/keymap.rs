@@ -922,6 +922,7 @@ fn parse_action(name: &str) -> Result<Action, KeymapError> {
         "review-accept" => Action::ReviewAccept,
         "review-reject" => Action::ReviewReject,
         "goto-hunk" => Action::GotoHunk,
+        "toggle-wrap" => Action::ToggleWrap,
         _ => return Err(KeymapError::UnknownAction(name.to_string())),
     })
 }
