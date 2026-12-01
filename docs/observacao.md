@@ -5,13 +5,63 @@ Referência de `nas hook` — a decisão está em
 documento é só como configurar o que já existe e como conferir que
 está funcionando, não as razões por trás.
 
-**Nesta etapa (PR 1 de 2)**: só o Claude Code tem adaptador, só os
+**Nesta etapa (PR 2 de 2)**: só o Claude Code tem adaptador, só os
 três eventos abaixo, e só os níveis de certeza "confirmada" e
-"desconhecida" (ADR 0009 §4 — "inferida" fica para depois). `nas
-hooks install`, que grava a configuração abaixo automaticamente, é o
-PR 2 — por enquanto, configure à mão.
+"desconhecida" (ADR 0009 §4 — "inferida" fica para depois).
 
-## Configurando os hooks à mão
+## Instalando com `nas hooks install`
+
+```sh
+nas hooks install
+```
+
+Descobre a raiz do projeto (a mesma lógica de `ProjectId::discover`
+usada pelo resto do nas) e grava os três eventos abaixo — sempre
+juntos, nunca um sem o outro (ver "por que os três juntos" mais
+abaixo) — em `.claude/settings.local.json` (pessoal, fora do
+Git — o padrão). O comando gravado usa o caminho absoluto do binário
+atual (`std::env::current_exe`, canonicalizado), nunca só `nas` —
+não depende do `PATH` de quem rodar o hook depois.
+
+- `--shared` grava em `.claude/settings.json` (versionado) em vez do
+  arquivo pessoal — só se você quiser que todo mundo que clonar o
+  projeto tenha a observação, sabendo que o hook vai falhar
+  silenciosamente (nunca bloqueando a edição, "falhar aberto" abaixo)
+  em qualquer máquina sem `nas` no mesmo caminho.
+- `--user` grava em `~/.claude/settings.json` (fora do projeto,
+  "sempre, em todo projeto") em vez dos dois arquivos de projeto.
+- `--yes` pula a confirmação — sem ela, o comando mostra o diff do
+  arquivo (antes/depois) e pergunta `[s/N]`; sem terminal interativo
+  e sem `--yes`, não grava nada e sai com código de saída diferente
+  de zero.
+
+A escrita é sempre um merge, nunca uma sobrescrita — qualquer outro
+hook, `permissions`, ou o que mais já estiver no arquivo continua lá.
+Rodar `install` de novo é idempotente (não duplica nada); se os três
+hooks já existirem apontando pra outro caminho de binário (a máquina
+mudou, ou o binário foi movido), `install` atualiza o caminho gravado
+em vez de acrescentar uma segunda entrada. Um JSON já inválido no
+arquivo nunca é tocado — o comando explica o erro e sai com código
+diferente de zero.
+
+`nas hooks uninstall` (com as mesmas flags de escopo) remove só as
+entradas do nas, com o mesmo diff e confirmação — nunca os hooks de
+outra ferramenta no mesmo arquivo, mesmo que compartilhem o mesmo
+`matcher`.
+
+`nas hooks status` mostra, para os três arquivos possíveis
+(`.claude/settings.local.json`, `.claude/settings.json`,
+`~/.claude/settings.json`), se cada um existe, se tem os hooks do
+nas, se o caminho gravado confere com o binário atual e se esse
+binário ainda existe — e quantos registros pendentes (`hook_pending/`)
+um `PreToolUse` sem `PostToolUse` ainda deixou em aberto.
+
+## Configurando os hooks à mão (referência)
+
+`nas hooks install` é a forma recomendada — o que segue é só
+referência, pra quem quiser entender (ou reproduzir) o que o comando
+grava, ou configurar manualmente numa máquina sem `nas hooks install`
+disponível (uma versão mais antiga do binário, por exemplo).
 
 Os hooks são configurados numa chave `hooks` dentro de
 `.claude/settings.local.json` (pessoal, fora do Git — recomendado) ou
@@ -123,9 +173,10 @@ aberta.
 
 ## Lista de verificação manual (com uma sessão real do Claude Code)
 
-1. Instale os três hooks (acima) num projeto de teste, com `nas` já
-   compilado (`cargo build --release`, usando o caminho do binário
-   resultante).
+1. Com `nas` já compilado (`cargo build --release`), rode
+   `nas hooks install --yes` num projeto de teste — confira que
+   `nas hooks status` mostra os três eventos com "caminho confere" e
+   "binário existe".
 2. Abra uma sessão do Claude Code nesse projeto e peça para ele editar
    (ou criar) um arquivo de texto qualquer — qualquer pedido que use
    `Edit`/`Write` serve.
