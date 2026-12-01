@@ -214,10 +214,9 @@ fn report_status(path: &Path, exe: &str) {
     for spec in &EVENTS {
         match commands.iter().find(|(name, _)| *name == spec.name) {
             Some((_, command)) => {
-                let expected = format!("{exe} hook {}", spec.suffix);
-                let path_confere = command == &expected;
                 let binario = recorded_binary(command, spec.suffix);
-                let binario_existe = binario.map(Path::new).is_some_and(Path::exists);
+                let path_confere = binario.as_deref() == Some(exe);
+                let binario_existe = binario.as_deref().map(Path::new).is_some_and(Path::exists);
                 println!(
                     "  {}: caminho do binário {} ao atual, binário {}",
                     spec.name,
@@ -234,17 +233,43 @@ fn report_status(path: &Path, exe: &str) {
     }
 }
 
-/// A parte de `command` antes de `" hook <suffix>"` — o caminho do
-/// binário que foi gravado, pra `status` conferir se ele ainda existe.
-fn recorded_binary<'a>(command: &'a str, suffix: &str) -> Option<&'a str> {
-    command.strip_suffix(&format!(" hook {suffix}"))
+/// O caminho do binário que foi gravado em `command` (a parte antes
+/// de `" hook <suffix>"`), pra `status` conferir se ele ainda existe
+/// — já sem aspas de shell, reconhecendo tanto a forma atual
+/// (`'<caminho>' hook <suffix>`, aspas simples pra sobreviver a um
+/// caminho com espaço) quanto a forma antiga sem aspas de
+/// instalações anteriores a este ajuste.
+fn recorded_binary(command: &str, suffix: &str) -> Option<String> {
+    let raw = command.strip_suffix(&format!(" hook {suffix}"))?;
+    Some(unquote_shell(raw))
 }
 
-/// true se `command` é uma chamada `<algum caminho> hook <suffix>` —
-/// identifica uma entrada como sendo do nas pelo próprio comando
-/// gravado (docs/observacao.md), não por quem a criou.
+/// true se `command` é uma chamada `<algum caminho> hook <suffix>`
+/// (com ou sem aspas de shell ao redor do caminho) — identifica uma
+/// entrada como sendo do nas pelo próprio comando gravado
+/// (docs/observacao.md), não por quem a criou.
 fn is_nas_command(command: &str, suffix: &str) -> bool {
     recorded_binary(command, suffix).is_some()
+}
+
+/// Escapa `path` como um argumento de shell seguro — aspas simples ao
+/// redor, com um `'` interno escapado como `'\''` — pra que o comando
+/// gravado funcione mesmo se o caminho do binário tiver um espaço.
+fn quote_shell(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
+/// Desfaz `quote_shell`. Devolve `s` como está se ele não começar e
+/// terminar com aspas simples — a forma antiga sem aspas, de
+/// instalações anteriores a este ajuste.
+fn unquote_shell(s: &str) -> String {
+    match s
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        Some(inner) => inner.replace("'\\''", "'"),
+        None => s.to_string(),
+    }
 }
 
 fn hook_command_matches(hook: &Value, suffix: &str) -> bool {
@@ -321,7 +346,7 @@ fn apply_install(root: &mut Map<String, Value>, exe: &str) -> Result<bool, Strin
 
     let mut changed = false;
     for spec in &EVENTS {
-        let command = format!("{exe} hook {}", spec.suffix);
+        let command = format!("{} hook {}", quote_shell(exe), spec.suffix);
         let array = hooks_obj
             .entry(spec.name)
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -342,17 +367,38 @@ fn apply_install(root: &mut Map<String, Value>, exe: &str) -> Result<bool, Strin
                     spec.name
                 )
             })?;
+            let mut found_in_group = false;
             for hook in hook_list.iter_mut() {
                 if !hook_command_matches(hook, spec.suffix) {
                     continue;
                 }
-                found = true;
+                found_in_group = true;
                 if hook.get("command").and_then(Value::as_str) != Some(command.as_str())
                     && let Some(hook_obj) = hook.as_object_mut()
                 {
                     hook_obj.insert("command".to_string(), Value::String(command.clone()));
                     changed = true;
                 }
+            }
+            if !found_in_group {
+                continue;
+            }
+            found = true;
+
+            // Só corrige o `matcher` de um grupo que já tem uma
+            // entrada do nas (acima) — nunca de um grupo de outra
+            // ferramenta, mesmo que compartilhe o mesmo evento.
+            let current_matcher = group_obj.get("matcher").and_then(Value::as_str);
+            if current_matcher != spec.matcher {
+                match spec.matcher {
+                    Some(matcher) => {
+                        group_obj.insert("matcher".to_string(), Value::String(matcher.to_string()));
+                    }
+                    None => {
+                        group_obj.remove("matcher");
+                    }
+                }
+                changed = true;
             }
         }
 
@@ -644,7 +690,7 @@ mod tests {
         assert_eq!(commands.len(), 3);
         assert!(
             commands.iter().any(|(name, cmd)| *name == "SessionStart"
-                && cmd == "/opt/nas/bin/nas hook session-start")
+                && cmd == "'/opt/nas/bin/nas' hook session-start")
         );
         let pre = value["hooks"]["PreToolUse"][0].as_object().unwrap();
         assert_eq!(pre["matcher"], WATCHED_MATCHER);
@@ -709,7 +755,145 @@ mod tests {
         assert!(
             commands
                 .iter()
-                .all(|(_, cmd)| cmd.starts_with("/caminho/novo/nas "))
+                .all(|(_, cmd)| cmd.starts_with("'/caminho/novo/nas' "))
+        );
+    }
+
+    #[test]
+    fn quote_e_unquote_shell_ida_e_volta() {
+        let path = "/caminho com espaço/e 'aspas'/nas";
+        assert_eq!(unquote_shell(&quote_shell(path)), path);
+    }
+
+    #[test]
+    fn recorded_binary_reconhece_forma_com_aspas_e_sem_aspas() {
+        assert_eq!(
+            recorded_binary("/opt/nas/bin/nas hook session-start", "session-start"),
+            Some("/opt/nas/bin/nas".to_string()),
+            "forma antiga, sem aspas"
+        );
+        assert_eq!(
+            recorded_binary(
+                "'/caminho com espaço/nas' hook session-start",
+                "session-start"
+            ),
+            Some("/caminho com espaço/nas".to_string()),
+            "forma atual, com aspas"
+        );
+    }
+
+    #[test]
+    fn install_escapa_caminho_do_binario_com_espaco() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        let exe = "/caminho com espaço/nas";
+
+        install_at(&path, exe, true).unwrap();
+
+        let value = read_json(&path);
+        let commands = find_nas_commands(value.as_object().unwrap());
+        assert_eq!(commands.len(), 3);
+        let (_, command) = commands
+            .iter()
+            .find(|(name, _)| *name == "SessionStart")
+            .unwrap();
+        assert_eq!(command, "'/caminho com espaço/nas' hook session-start");
+        assert_eq!(
+            recorded_binary(command, "session-start"),
+            Some(exe.to_string())
+        );
+    }
+
+    #[test]
+    fn install_atualiza_forma_antiga_sem_aspas_para_a_nova() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "hooks": {
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": "/opt/nas/bin/nas hook session-start"}]}
+                    ],
+                    "PreToolUse": [
+                        {
+                            "matcher": WATCHED_MATCHER,
+                            "hooks": [{"type": "command", "command": "/opt/nas/bin/nas hook pre-tool-use"}]
+                        }
+                    ],
+                    "PostToolUse": [
+                        {
+                            "matcher": WATCHED_MATCHER,
+                            "hooks": [{"type": "command", "command": "/opt/nas/bin/nas hook post-tool-use"}]
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        install_at(&path, "/opt/nas/bin/nas", true).unwrap();
+
+        let value = read_json(&path);
+        let commands = find_nas_commands(value.as_object().unwrap());
+        assert_eq!(commands.len(), 3, "não deveria duplicar entradas");
+        assert!(
+            commands
+                .iter()
+                .all(|(_, cmd)| cmd.starts_with("'/opt/nas/bin/nas' hook ")),
+            "forma antiga deveria ter sido atualizada pra forma com aspas"
+        );
+    }
+
+    #[test]
+    fn install_corrige_matcher_divergente_so_do_grupo_do_nas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        let exe = "/opt/nas/bin/nas";
+        install_at(&path, exe, true).unwrap();
+
+        // Diverge o matcher do grupo do nas, e acrescenta um grupo de
+        // outra ferramenta no mesmo evento com um matcher também
+        // diferente do esperado — só o primeiro deve ser corrigido.
+        let mut value = read_json(&path);
+        value["hooks"]["PreToolUse"][0]["matcher"] = serde_json::json!("Edit");
+        value["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": "meu-linter"}]
+            }));
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        install_at(&path, exe, true).unwrap();
+
+        let after = read_json(&path);
+        assert_eq!(after["hooks"]["PreToolUse"][0]["matcher"], WATCHED_MATCHER);
+        assert_eq!(
+            after["hooks"]["PreToolUse"][1]["matcher"], "Bash",
+            "matcher de outra ferramenta não deveria ser tocado"
+        );
+    }
+
+    #[test]
+    fn install_remove_matcher_indevido_do_grupo_session_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        let exe = "/opt/nas/bin/nas";
+        install_at(&path, exe, true).unwrap();
+
+        let mut value = read_json(&path);
+        value["hooks"]["SessionStart"][0]["matcher"] = serde_json::json!("algo");
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        install_at(&path, exe, true).unwrap();
+
+        let after = read_json(&path);
+        assert!(
+            after["hooks"]["SessionStart"][0].get("matcher").is_none(),
+            "SessionStart não deveria ter matcher"
         );
     }
 
