@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 tree-house-bindings = { version = "0.2", features = ["tree-sitter-language"] }
 tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"

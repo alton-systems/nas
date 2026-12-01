@@ -22,11 +22,15 @@
 //! depois, sem duplicar a dependência do `tree-sitter` em outro
 //! crate.
 
+mod highlight;
+mod input;
 mod markdown;
 mod rust;
 
 use std::fmt;
 use std::path::Path;
+
+pub use highlight::{Edit, HighlightSpan, Highlighter, Scope};
 
 /// A categoria de um símbolo — o "tipo" que `list_symbols` devolve
 /// junto do nome e do intervalo de linhas.

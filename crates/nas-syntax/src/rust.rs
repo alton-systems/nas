@@ -13,41 +13,22 @@
 //! símbolo só, não uma lista de símbolos aninhados; os métodos de um
 //! `trait` são assinaturas sem corpo, fora do escopo desta etapa).
 
-use std::ops::Range;
+use tree_house_bindings::{Grammar, Node, Parser};
 
-use tree_house_bindings::{Grammar, Input, Node, Parser};
-
+use crate::input::StrInput;
 use crate::{Symbol, SymbolKind};
 
-/// Um `Input` de `tree-house-bindings` sobre um `&str` contíguo — o
-/// caso mais simples possível do trait (um só "chunk", sem fronteira
-/// nenhuma pra caminhar): `cursor_at` ignora o deslocamento pedido e
-/// sempre devolve o mesmo `&str` (cujo próprio `impl Cursor for &str`,
-/// de `regex-cursor`, já devolve `chunk()` = o texto inteiro e
-/// `offset()` = 0 — exatamente o que faz a leitura do parser acertar
-/// o deslocamento certo sem nenhuma lógica extra aqui).
-struct StrInput<'a> {
-    text: &'a str,
-}
-
-impl<'a> Input for StrInput<'a> {
-    type Cursor = &'a str;
-
-    fn cursor_at(&mut self, _offset: u32) -> &mut &'a str {
-        &mut self.text
-    }
-
-    fn eq(&mut self, range1: Range<u32>, range2: Range<u32>) -> bool {
-        let bytes = self.text.as_bytes();
-        bytes[range1.start as usize..range1.end as usize]
-            == bytes[range2.start as usize..range2.end as usize]
-    }
+/// A gramática Rust embutida, convertida pro tipo que
+/// `tree-house-bindings` entende — compartilhada entre `list_symbols`
+/// (aqui) e `crate::highlight` (destaque de sintaxe, ADR 0010).
+pub(crate) fn grammar() -> Grammar {
+    tree_sitter_rust::LANGUAGE.try_into().expect(
+        "a gramática Rust embutida é incompatível com o runtime embutido (ABI) — ver ADR 0006 §8",
+    )
 }
 
 pub(crate) fn list_symbols(source: &str) -> Vec<Symbol> {
-    let grammar: Grammar = tree_sitter_rust::LANGUAGE.try_into().expect(
-        "a gramática Rust embutida é incompatível com o runtime embutido (ABI) — ver ADR 0006 §8",
-    );
+    let grammar = grammar();
     let mut parser = Parser::new();
     parser
         .set_grammar(grammar)
