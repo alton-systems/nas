@@ -19,6 +19,7 @@ use nas_keys::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::file_selector::FileSelector;
 use crate::palette::Palette;
 
 /// Quantos comandos `App::recent_commands` guarda, mais recente
@@ -27,6 +28,13 @@ use crate::palette::Palette;
 /// comandos"); não precisa de uma lista maior que algumas telas de
 /// resultado.
 const RECENT_COMMANDS_LIMIT: usize = 20;
+
+/// Quantos arquivos `App::recent_files` guarda, mais recente primeiro
+/// — mesma ideia de `RECENT_COMMANDS_LIMIT`, mas pro seletor de
+/// arquivos (`Ctrl+o`, docs/keys.md §5.7): com a busca vazia, ele
+/// mostra os buffers abertos e depois esta lista, antes do resto do
+/// projeto.
+const RECENT_FILES_LIMIT: usize = 20;
 
 /// O journal de histórico, compartilhado com o panic hook de
 /// `main.rs` (ver `install_panic_hook`) — pra que um pânico também
@@ -251,7 +259,6 @@ fn splice_text(text: &str, from_char: usize, to_char: usize, inserted: &str) -> 
 /// O que uma linha de entrada está pedindo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptKind {
-    OpenFile,
     Search,
     SwitchBuffer,
     GotoLine,
@@ -435,6 +442,17 @@ pub struct App {
     /// Visual — rastrear isso exigiria mapear toda `Action` de volta a
     /// um nome de comando, o que nem toda `Action` tem.
     recent_commands: Vec<String>,
+    /// O seletor de arquivos ativo (`Ctrl+o`, docs/keys.md §5.7), se
+    /// houver um — ver [`crate::file_selector::FileSelector`]. Igual a
+    /// `overlay`/`prompt`/`palette`: nenhuma tecla chega à máquina
+    /// modal enquanto ativo.
+    pub file_selector: Option<FileSelector>,
+    /// Caminhos abertos recentemente pelo seletor de arquivos, mais
+    /// recente primeiro — persistido em `recent_files.json`, na pasta
+    /// de histórico do projeto (`history_dir`), pra sobreviver entre
+    /// sessões. Vazio sem projeto ligado (`attach_project` é quem
+    /// carrega do disco).
+    recent_files: Vec<PathBuf>,
     /// A configuração resolvida (ADR 0007) — `Default` sem nenhum
     /// arquivo de configuração, exatamente o comportamento de antes
     /// desta etapa. `ui::draw` lê `line_numbers`; `apply_action` lê
@@ -510,6 +528,8 @@ impl App {
             overlay: None,
             palette: None,
             recent_commands: Vec::new(),
+            file_selector: None,
+            recent_files: Vec::new(),
             config: nas_config::Config::default(),
             theme: nas_config::Theme::default(),
             config_paths: None,
@@ -639,6 +659,7 @@ impl App {
     /// respondem "histórico não disponível" em vez de fazer nada.
     pub fn attach_project(&mut self, project: ProjectId, state_home: PathBuf) {
         self.project = Some((project, state_home));
+        self.recent_files = self.load_recent_files();
     }
 
     /// A pasta de histórico deste projeto, criando-a se preciso
@@ -656,6 +677,63 @@ impl App {
     /// antes de incluí-la numa revisão ou restaurar um checkpoint.
     fn project_root(&self) -> Option<&Path> {
         Some(self.project.as_ref()?.0.root())
+    }
+
+    /// A raiz que o seletor de arquivos varre: a do projeto ligado,
+    /// ou o diretório atual sem nenhum (docs/keys.md §5.7, "fora de
+    /// um projeto, lista a pasta atual").
+    fn selector_root(&self) -> PathBuf {
+        self.project_root()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
+    fn recent_files_path(&self) -> Option<PathBuf> {
+        Some(self.history_dir()?.join("recent_files.json"))
+    }
+
+    /// Lê `recent_files.json` da pasta de histórico do projeto —
+    /// vazio sem projeto ligado, sem o arquivo ainda (primeira vez) ou
+    /// se o conteúdo não for uma lista de caminhos válida (ex.:
+    /// corrompido por fora do nas).
+    fn load_recent_files(&self) -> Vec<PathBuf> {
+        let Some(path) = self.recent_files_path() else {
+            return Vec::new();
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<String>>(&text)
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn save_recent_files(&self) {
+        let Some(path) = self.recent_files_path() else {
+            return;
+        };
+        let paths: Vec<String> = self
+            .recent_files
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        if let Ok(json) = serde_json::to_string_pretty(&paths) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    /// Marca `path` como aberto agora, pra aparecer primeiro na busca
+    /// vazia do seletor de arquivos na próxima vez (docs/keys.md
+    /// §5.7) — chamado de dentro de `open_file`, então vale pra toda
+    /// forma de abrir um arquivo (pelo próprio seletor, ou digitando
+    /// um caminho que não bateu em nada e foi criado/aberto direto).
+    fn bump_recent_file(&mut self, path: &Path) {
+        self.recent_files.retain(|existing| existing != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(RECENT_FILES_LIMIT);
+        self.save_recent_files();
     }
 
     pub fn document(&self) -> &Document {
@@ -826,6 +904,11 @@ impl App {
             return;
         }
 
+        if self.file_selector.is_some() {
+            self.handle_file_selector_key(key);
+            return;
+        }
+
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
             return;
@@ -988,7 +1071,7 @@ impl App {
         self.status_message = None;
 
         match action {
-            SystemAction::OpenFile => self.open_prompt(PromptKind::OpenFile),
+            SystemAction::OpenFile => self.open_file_selector(),
             SystemAction::SwitchBuffer => self.open_prompt(PromptKind::SwitchBuffer),
             SystemAction::CheckpointNew => self.open_prompt(PromptKind::CheckpointName),
             SystemAction::CheckpointList => self.checkpoint_list(),
@@ -1593,6 +1676,14 @@ impl App {
             self.update_incremental_search();
             return;
         }
+        if self.file_selector.is_some() {
+            for c in text.chars() {
+                if let Some(selector) = &mut self.file_selector {
+                    selector.push_char(c);
+                }
+            }
+            return;
+        }
         if self.document().selection_range().is_some() {
             self.document_mut().delete_selection();
         }
@@ -1647,7 +1738,6 @@ impl App {
             return;
         };
         match prompt.kind {
-            PromptKind::OpenFile => self.open_file(&prompt.input),
             // O cursor já está no último match encontrado (ou de volta
             // na posição original, se nada bateu) — só sair do prompt.
             PromptKind::Search => {}
@@ -1682,6 +1772,7 @@ impl App {
         if let Some(index) = self.find_buffer_by_path(&resolved) {
             self.active = index;
             self.check_external_change_active();
+            self.bump_recent_file(&resolved);
             return;
         }
 
@@ -1696,6 +1787,7 @@ impl App {
         if let Some(index) = self.find_buffer_by_key(&key) {
             self.active = index;
             self.check_external_change_active();
+            self.bump_recent_file(&resolved);
             return;
         }
 
@@ -1703,6 +1795,7 @@ impl App {
             Ok(document) => {
                 self.buffers.push(Buffer::new(document));
                 self.active = self.buffers.len() - 1;
+                self.bump_recent_file(&resolved);
             }
             Err(OpenError::NotUtf8) => {
                 self.set_status_message(format!("'{path}' não é UTF-8 válido."));
@@ -1711,6 +1804,121 @@ impl App {
                 self.set_status_message(format!("Erro ao abrir '{path}': {err}"));
             }
         }
+    }
+
+    /// Abre o seletor de arquivos (`Ctrl+o`, docs/keys.md §5.7) —
+    /// varre a raiz do projeto ligado (ou o diretório atual, fora de
+    /// um) numa thread separada; a busca vazia mostra primeiro os
+    /// buffers abertos, depois os arquivos recentes, antes do resto do
+    /// projeto (`file_selector_initial_order`).
+    fn open_file_selector(&mut self) {
+        let root = self.selector_root();
+        let initial = self.file_selector_initial_order(&root);
+        self.file_selector = Some(FileSelector::new(root, initial));
+    }
+
+    /// `main.rs` chama isto a cada volta do loop de eventos enquanto o
+    /// seletor de arquivos está varrendo (`file_selector_is_scanning`)
+    /// — absorve o que a thread de varredura já entregou, pra a lista
+    /// crescer na tela mesmo sem o usuário apertar nenhuma tecla.
+    pub fn poll_file_selector(&mut self) {
+        if let Some(selector) = &mut self.file_selector {
+            selector.poll_scan();
+        }
+    }
+
+    /// Se vale a pena `main.rs` encurtar o timeout do `poll` do
+    /// terminal (ver `EXTERNAL_CHANGE_CHECK_INTERVAL`/
+    /// `FILE_SELECTOR_POLL_INTERVAL`) — sem o seletor aberto, ou já com
+    /// a varredura dele terminada, o timeout normal (mais longo) basta.
+    pub fn file_selector_is_scanning(&self) -> bool {
+        self.file_selector
+            .as_ref()
+            .is_some_and(FileSelector::is_scanning)
+    }
+
+    /// `Esc` fecha sem abrir nada; `Up`/`Down` movem a seleção; `Enter`
+    /// abre o item selecionado (`confirm_file_selector`); qualquer
+    /// caractere normal entra na busca — mesmo princípio de
+    /// `handle_palette_key`, nenhuma tecla chega à máquina modal
+    /// enquanto o seletor está ativo.
+    fn handle_file_selector_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.file_selector = None,
+            KeyCode::Up => {
+                if let Some(selector) = &mut self.file_selector {
+                    selector.move_selection(-1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(selector) = &mut self.file_selector {
+                    selector.move_selection(1);
+                }
+            }
+            KeyCode::Enter => self.confirm_file_selector(),
+            KeyCode::Backspace => {
+                if let Some(selector) = &mut self.file_selector {
+                    selector.backspace();
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(selector) = &mut self.file_selector {
+                    selector.push_char(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Com um item selecionado (a lista não está vazia), abre esse
+    /// caminho — exatamente como `open_file` já fazia pelo prompt
+    /// antigo. Sem nenhum item (a busca não bateu em nada), e o texto
+    /// digitado parece um caminho (começa com `~` ou tem uma `/`),
+    /// abre ou cria esse caminho direto — docs/keys.md §5.7.
+    fn confirm_file_selector(&mut self) {
+        let Some(selector) = self.file_selector.take() else {
+            return;
+        };
+        if let Some(path) = selector.selected_path() {
+            self.open_file(&path.display().to_string());
+            return;
+        }
+        let query = selector.query;
+        if looks_like_path(&query) {
+            self.open_file(&query);
+        } else {
+            self.set_status_message("Nenhum arquivo encontrado.".to_string());
+        }
+    }
+
+    /// A ordem inicial do seletor de arquivos com a busca vazia: os
+    /// buffers abertos agora, depois os arquivos recentes
+    /// (`recent_files`) que não estejam já na primeira parte — ambos
+    /// convertidos pra caminho relativo à raiz quando possível
+    /// (`to_display_path`), pra combinar com os caminhos que a
+    /// varredura também produz.
+    fn file_selector_initial_order(&self, root: &Path) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        for buffer in &self.buffers {
+            if let Some(path) = buffer.document.path() {
+                let display = to_display_path(path, root);
+                if seen.insert(display.clone()) {
+                    order.push(display);
+                }
+            }
+        }
+        for path in &self.recent_files {
+            let display = to_display_path(path, root);
+            if seen.insert(display.clone()) {
+                order.push(display);
+            }
+        }
+        order
     }
 
     fn find_buffer_by_path(&self, path: &Path) -> Option<usize> {
@@ -3650,11 +3858,12 @@ fn synthesize_key_event(key: Key, ctrl: bool) -> KeyEvent {
     KeyEvent::new(code, modifiers)
 }
 
-/// Resolve o caminho digitado no prompt de abrir arquivo: `~` (ou
-/// `~/...`) expande pro diretório home; um caminho relativo é resolvido
-/// a partir do diretório onde o nas foi iniciado — como o nas nunca
-/// troca de diretório durante a execução, isso é só o diretório atual
-/// do processo. Um caminho absoluto passa direto.
+/// Resolve o caminho que `open_file` recebe (do seletor de arquivos ou
+/// digitado direto): `~` (ou `~/...`) expande pro diretório home; um
+/// caminho relativo é resolvido a partir do diretório onde o nas foi
+/// iniciado — como o nas nunca troca de diretório durante a execução,
+/// isso é só o diretório atual do processo. Um caminho absoluto passa
+/// direto.
 fn expand_path(input: &str) -> PathBuf {
     let path = Path::new(input);
     if let Ok(rest) = path.strip_prefix("~")
@@ -3668,6 +3877,26 @@ fn expand_path(input: &str) -> PathBuf {
         return cwd.join(path);
     }
     path.to_path_buf()
+}
+
+/// O caminho que o seletor de arquivos mostra pra `path`: relativo a
+/// `root` quando `path` está dentro dela (o caso comum — um buffer ou
+/// recente do próprio projeto), o próprio `path` absoluto senão (um
+/// buffer aberto de fora da raiz). `FileSelector::selected_path` sabe
+/// resolver os dois casos de volta.
+fn to_display_path(path: &Path, root: &Path) -> PathBuf {
+    path.strip_prefix(root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Se `input` parece um caminho de arquivo — começa com `~` (expande
+/// pro home) ou tem uma `/` em algum lugar (absoluto, `./relativo`, ou
+/// `pasta/arquivo`) — o suficiente pra `confirm_file_selector` decidir
+/// entre abrir/criar esse caminho direto ou só avisar que nada bateu
+/// na busca (docs/keys.md §5.7).
+fn looks_like_path(input: &str) -> bool {
+    input.starts_with('~') || input.contains('/')
 }
 
 #[cfg(test)]
@@ -3788,24 +4017,24 @@ mod tests {
     }
 
     #[test]
-    fn durante_o_prompt_teclas_nunca_chegam_na_maquina_modal() {
-        // 'j' durante o prompt deve digitar 'j' no prompt, nunca mover o
-        // cursor do documento como comando visual.
+    fn durante_o_seletor_de_arquivos_teclas_nunca_chegam_na_maquina_modal() {
+        // 'j' durante o seletor de arquivos deve digitar 'j' na busca
+        // dele, nunca mover o cursor do documento como comando visual.
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         type_text(&mut app, "abc");
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
         let position_before = app.document().cursor_position();
 
-        app.handle_key(ctrl_key(KeyCode::Char('o'))); // Ctrl+o: abre o prompt de arquivo
+        app.handle_key(ctrl_key(KeyCode::Char('o'))); // Ctrl+o: abre o seletor de arquivos
         app.handle_key(key(KeyCode::Char('j')));
         app.handle_key(key(KeyCode::Char('k')));
 
-        assert_eq!(app.prompt.as_ref().unwrap().input, "jk");
+        assert_eq!(app.file_selector.as_ref().unwrap().query, "jk");
         assert_eq!(app.document().cursor_position(), position_before);
 
         app.handle_key(key(KeyCode::Esc));
-        assert!(app.prompt.is_none());
+        assert!(app.file_selector.is_none());
     }
 
     #[test]
@@ -4024,7 +4253,7 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
 
-        assert!(app.prompt.is_none());
+        assert!(app.file_selector.is_none());
         assert_eq!(app.buffers.len(), 2);
         assert_eq!(app.active, 1);
         assert_eq!(text(&app), "", "o buffer novo começa vazio");
@@ -4054,6 +4283,117 @@ mod tests {
 
         assert_eq!(app.buffers.len(), 2, "não deveria duplicar o buffer");
         assert_eq!(app.active, first_open_index);
+    }
+
+    /// Espera a varredura do seletor de arquivos ativo terminar — como
+    /// `file_selector::tests::wait_for_scan`, mas por fora do módulo
+    /// (só os métodos públicos de `FileSelector`, via `App`).
+    fn wait_for_file_selector_scan(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.file_selector_is_scanning() {
+            app.poll_file_selector();
+            assert!(Instant::now() < deadline, "varredura não terminou a tempo");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn seletor_de_arquivos_escolhe_o_item_da_lista_quando_ha_um_selecionado() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        fs::write(dir.path().join("escolhido.txt"), "conteudo").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.attach_project(
+            ProjectId::discover(dir.path()).expect("descobrir projeto"),
+            tempfile::tempdir().unwrap().keep(),
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        wait_for_file_selector_scan(&mut app);
+        // Busca aproximada, não o caminho inteiro — se Enter abrisse o
+        // texto digitado literalmente (como o prompt antigo fazia),
+        // isto falharia por não achar um arquivo chamado "escolido".
+        type_str(&mut app, "escolido");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.file_selector.is_none());
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(text(&app), "conteudo");
+    }
+
+    #[test]
+    fn seletor_de_arquivos_sem_match_e_sem_parecer_caminho_so_avisa() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        fs::write(dir.path().join("a.txt"), "").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.attach_project(
+            ProjectId::discover(dir.path()).expect("descobrir projeto"),
+            tempfile::tempdir().unwrap().keep(),
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        wait_for_file_selector_scan(&mut app);
+        type_str(&mut app, "nada-bate-com-isto-sem-barra-nenhuma");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.file_selector.is_none());
+        assert_eq!(app.buffers.len(), 1, "não deveria ter aberto nada");
+        assert!(app.status_message.is_some());
+    }
+
+    #[test]
+    fn seletor_de_arquivos_com_caminho_que_nao_bate_em_nada_abre_ou_cria() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let novo = dir.path().join("novo.txt");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.attach_project(
+            ProjectId::discover(dir.path()).expect("descobrir projeto"),
+            tempfile::tempdir().unwrap().keep(),
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        wait_for_file_selector_scan(&mut app);
+        type_str(&mut app, novo.to_str().unwrap()); // caminho absoluto, não existe ainda
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.file_selector.is_none());
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(text(&app), "");
+    }
+
+    #[test]
+    fn seletor_de_arquivos_com_busca_vazia_mostra_buffers_abertos_e_recentes_primeiro() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.attach_project(
+            ProjectId::discover(dir.path()).expect("descobrir projeto"),
+            tempfile::tempdir().unwrap().keep(),
+        );
+        app.open_file(a.to_str().unwrap());
+        app.open_file(b.to_str().unwrap());
+
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        wait_for_file_selector_scan(&mut app);
+
+        let first_two: Vec<String> = app
+            .file_selector
+            .as_ref()
+            .unwrap()
+            .visible_entries()
+            .take(2)
+            .map(|path| path.display().to_string())
+            .collect();
+        // "a.txt" é o buffer ativo agora (aberto por último); "b.txt"
+        // é o outro buffer aberto — os dois vêm antes do resto da
+        // varredura, nessa ordem (busca vazia, docs/keys.md §5.7).
+        assert_eq!(first_two, vec!["a.txt", "b.txt"]);
     }
 
     /// Mesma proteção do teste acima, mas pelo caminho canônico: um
@@ -4443,14 +4783,14 @@ mod tests {
     }
 
     #[test]
-    fn bracketed_paste_vai_pro_prompt_quando_ativo() {
+    fn bracketed_paste_vai_pro_seletor_de_arquivos_quando_ativo() {
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         type_text(&mut app, "abc");
-        app.handle_key(ctrl_key(KeyCode::Char('o'))); // abre o prompt de abrir arquivo
+        app.handle_key(ctrl_key(KeyCode::Char('o'))); // abre o seletor de arquivos
 
         app.handle_paste("/tmp/colado.txt".to_string());
 
-        assert_eq!(app.prompt.as_ref().unwrap().input, "/tmp/colado.txt");
+        assert_eq!(app.file_selector.as_ref().unwrap().query, "/tmp/colado.txt");
         assert_eq!(text(&app), "abc", "o documento não deve ter sido tocado");
     }
 
