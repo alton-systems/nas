@@ -67,6 +67,15 @@ pub(crate) fn options() -> Vec<OptionSpec> {
             project_allowed: false,
             parse: parse_bool,
         },
+        // Quebra de linha visual (docs/decisions/0011-quebra-de-linha.md)
+        // — mesma razão de `syntax`/`line_numbers`: como o texto aparece
+        // pra quem está editando, não uma convenção do projeto.
+        OptionSpec {
+            name: "wrap",
+            default: OptionValue::Str("auto".to_string()),
+            project_allowed: false,
+            parse: parse_wrap,
+        },
     ]
 }
 
@@ -101,6 +110,18 @@ fn parse_keyboard_layout(item: &Item) -> Result<OptionValue, String> {
     if nas_keys::Layout::from_name(value).is_none() {
         return Err(format!(
             "layout de teclado desconhecido {value:?} — use \"qwerty\" ou \"qwerty-abnt\""
+        ));
+    }
+    Ok(OptionValue::Str(value.to_string()))
+}
+
+fn parse_wrap(item: &Item) -> Result<OptionValue, String> {
+    let value = item
+        .as_str()
+        .ok_or_else(|| "esperava um texto".to_string())?;
+    if crate::config::WrapOption::from_name(value).is_none() {
+        return Err(format!(
+            "valor desconhecido {value:?} — use \"auto\", \"on\" ou \"off\""
         ));
     }
     Ok(OptionValue::Str(value.to_string()))

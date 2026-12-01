@@ -14,7 +14,7 @@ mod theme;
 mod toml_parse;
 mod value;
 
-pub use config::Config;
+pub use config::{Config, WrapOption};
 pub use error::{ConfigError, format_errors};
 pub use loader::{Loaded, load};
 pub use paths::{config_home, project_config_path, user_config_dir};
