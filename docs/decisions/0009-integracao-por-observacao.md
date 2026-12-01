@@ -107,7 +107,55 @@ o caminho recomendado nem o que esta ADR investe em melhorar a
 seguir — ver a reavaliação de 3b/3h na ADR 0006 §8 (atualizada por
 esta ADR, abaixo).
 
-### 4. Observação via hooks, para o Claude Code primeiro
+### 4. Autoria como evidência, com nível de certeza
+
+**O tipo `Author` (ADR 0005 §1) não muda** — `User`, `Ai { agent,
+session }`, `Extension(String)`, `External` continuam significando o
+que já significam. O que esta ADR acrescenta é uma segunda dimensão,
+ortogonal, em toda entrada do journal: **o nível de certeza da
+evidência** por trás daquele autor.
+
+- **Confirmada**: o nas tem prova direta. `User` e `Extension` já são
+  sempre confirmados hoje — é o próprio nas quem aplica a transação,
+  não há o que inferir. Pra `Ai`, confirmada significa especificamente
+  um hook com `session_id`, correlacionado a um par `PreToolUse`/
+  `PostToolUse` cujo conteúdo de antes e depois bracketa exatamente a
+  diferença registrada (§5, abaixo) — nunca só "um hook disparou", que
+  por si só não prova que o conteúdo final é mesmo o que o hook
+  relatou.
+- **Inferida**: um indício sem prova — por exemplo, uma mudança
+  detectada pelo disco durante a janela de uma sessão de IA ativa (um
+  hook recente no mesmo projeto), mas sem um hook de ferramenta de
+  arquivo cobrindo aquele caminho especificamente (ex.: editado pelo
+  shell). Mostrada como suposição ("provavelmente sessão X") — **nunca
+  grava `Author::Ai`** por conta disso; o autor registrado no journal
+  continua `External`, só com uma anotação de suspeita ao lado,
+  visualmente distinta de autoria confirmada.
+- **Desconhecida**: sem evidência nenhuma — o `External` liso de hoje,
+  sem nenhuma suspeita anotada.
+
+**A revisão (ADR 0008) e `Ctrl+t a` mostram o nível**, ao lado do
+autor — não só "quem", mas "com que certeza". **O nas nunca promove
+uma inferência a fato**: o único jeito de um trecho aparecer como
+`Author::Ai` no journal é ter evidência confirmada; tudo que não
+atinge esse bar fica em `External`, confirmado ou não para
+"desconhecida", com ou sem a anotação de suspeita para "inferida".
+
+**Por que detectar uma mudança no disco não é prova de quem a fez.**
+A detecção de mudança externa (ADR 0005 §1) — hoje por `stat`
+periódico, nunca `inotify`/`notify` — e mesmo que um dia adote
+monitoramento contínuo, o sistema de arquivos só informa *que* um
+caminho mudou, nunca *qual processo* escreveu: `inotify` (ou
+qualquer API equivalente) não carrega um PID nem qualquer identidade
+de quem fez a escrita. Por isso a certeza "confirmada" nunca pode vir
+só de observar o disco — precisa de um hook, no nível do processo,
+correlacionado por conteúdo (§5). Isso também é o motivo de a
+inferência por shell (acima) nunca poder subir pra confirmada: não
+existe, hoje, nenhum sinal de nível de processo que ligue uma escrita
+do shell a uma sessão específica — só coincidência de janela de
+tempo, que é indício, não prova.
+
+### 5. Observação via hooks, para o Claude Code primeiro
 
 **Regra central: hooks dizem *quem* fez a mudança; o conteúdo do
 disco continua sendo a verdade sobre *o que* mudou.** Isso é a mesma
@@ -122,13 +170,18 @@ disparam um comando externo em pontos nomeados da sessão, passando
 um JSON pelo stdin e configurados em `.claude/settings.json` (ou
 `settings.local.json`/`~/.claude/settings.json`, fora do projeto) sob
 uma chave `hooks` por nome de evento, cada entrada com um `matcher`
-(ex. nome da ferramenta) e um `command`. Dois eventos bastam pro
+(ex. nome da ferramenta) e um `command`. Três eventos bastam pro
 desenho abaixo — confirmados contra a documentação oficial antes de
 escrever esta ADR:
 
 - **`SessionStart`** — dispara no início (ou retomada) de uma
   sessão; o JSON no stdin inclui, entre os campos comuns a todo
   hook, `session_id` e `cwd`.
+- **`PreToolUse`** — dispara **antes** de uma chamada de ferramenta
+  executar; mesmo filtro por `matcher` de nome de ferramenta; o JSON
+  inclui `session_id`, `tool_name` e `tool_input.file_path` — o
+  conteúdo ainda não foi tocado, então não há `tool_response` ainda,
+  mas o caminho já é conhecido.
 - **`PostToolUse`** — dispara depois de uma chamada de ferramenta
   bem-sucedida; pode ser filtrado por `matcher` pro nome da
   ferramenta (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`); o JSON
@@ -137,7 +190,8 @@ escrever esta ADR:
 
 (O esquema completo de `tool_input`/`tool_response` não está
 documentado em detalhe por ferramenta — `file_path` é o único campo
-de que este desenho depende, e esse está confirmado.)
+de que este desenho depende, e esse está confirmado pros dois
+eventos de ferramenta.)
 
 **Um comando novo, sem daemon.** `nas hook <evento>` lê o JSON do
 stdin e grava no histórico do projeto (`~/.local/state/nas/history/
@@ -163,51 +217,79 @@ histórico, grava, e termina.
   checkpoint automático de uma sessão que nunca edita nada é barato e
   cai na mesma poda que qualquer outro automático (ADR 0005 §5, os 20
   mais recentes por projeto) — não é um problema novo.
+- **Antes de cada edição pelas ferramentas de arquivo** (`nas hook
+  pre-tool-use`, matando em `Edit|Write|MultiEdit|NotebookEdit`): lê
+  o conteúdo atual do arquivo em `tool_input.file_path` e guarda esse
+  conteúdo em `objects/` (o mesmo armazenamento endereçado por
+  conteúdo que os checkpoints já usam, ADR 0005 §5 — dedup
+  automático, nenhuma estrutura nova), referenciado por um registro
+  leve por `(session, file)`. **Se esse conteúdo já difere do último
+  estado conhecido** daquele arquivo (o checkpoint de sessão, na
+  primeira vez; o conteúdo capturado pelo `post-tool-use` anterior,
+  depois) — alguém ou algo mudou o arquivo sem passar por um hook
+  desde a última vez que o nas soube do seu estado —, essa diferença
+  é registrada no journal **primeiro**, antes de qualquer coisa: como
+  `Author::User` se o próprio histórico já tiver uma entrada de
+  `User` pendente pra esse exato conteúdo (o usuário digitou no
+  `nas-term`, que já journalou por conta própria, e esta checagem só
+  está vendo o reflexo disso no disco), ou como `Author::External`
+  (desconhecida, §4) no caso geral. **Esse conteúdo nunca é atribuído
+  ao agente** — é, por definição, o que já estava lá antes dele agir.
 - **Depois de cada edição pelas ferramentas de arquivo** (`nas hook
-  post-tool-use`, matando em `Edit|Write|MultiEdit|NotebookEdit`):
-  lê o conteúdo atual do arquivo em `tool_input.file_path`, compara
-  contra o último estado conhecido daquele arquivo nesta sessão (o
-  checkpoint de sessão, na primeira edição; o próprio registro desta
-  rotina, depois), grava a diferença no journal com `Author::Ai
-  {agent: "claude-code", session}`, e chama
-  `nas_history::record_last_save` com o hash do conteúdo novo e esse
-  mesmo autor — **exatamente o mecanismo da issue #28**, hoje chamado
-  de dentro de `nas --mcp` (`Workspace::record_last_save`,
-  `nas-commands::context`), aqui chamado do lado de fora, a partir do
-  hook. O efeito é o mesmo: um `nas-term` eventualmente aberto no
-  mesmo arquivo confere `get_last_save` antes de journalar como
-  `External` — bate o hash, já foi registrada por este hook, não
-  duplica a autoria.
+  post-tool-use`, mesmo matcher): lê o conteúdo atual do arquivo e
+  busca o registro deixado pelo `pre-tool-use` que acabou de rodar
+  pra esse mesmo `(session, file)`. **Se o par existe** — o `pre` mais
+  recente bracketa exatamente esta chamada —, a diferença entre o
+  conteúdo de antes (do `pre`) e o de agora é do agente: grava no
+  journal como `Author::Ai {agent: "claude-code", session}`, evidência
+  **confirmada** (§4) — tem hook com `session_id` **e** o conteúdo
+  bracketado confere com a edição informada, as duas condições que a
+  §4 exige. Em seguida chama `nas_history::record_last_save` com o
+  hash do conteúdo novo e esse autor — **o mecanismo da issue #28**,
+  hoje chamado de dentro de `nas --mcp`
+  (`Workspace::record_last_save`, `nas-commands::context`), aqui
+  chamado do lado de fora, a partir do hook; o efeito é o mesmo: um
+  `nas-term` eventualmente aberto no mesmo arquivo confere
+  `get_last_save` antes de journalar como `External` — bate o hash,
+  já foi registrada por este hook, não duplica a autoria.
 
-  **Ponto aberto pra implementação, não decidido aqui**: guardar só
-  o *hash* da última gravação (o que a issue #28 já faz) basta pra
-  evitar duplicar no `nas-term`, mas não basta pra calcular a
-  diferença da *próxima* edição — pra isso, esta rotina precisa do
-  *conteúdo* do último estado conhecido, não só do hash. A forma mais
-  direta de resolver, sem inventar um formato de armazenamento novo,
-  é guardar esse conteúdo no mesmo `objects/` endereçado por conteúdo
-  que os checkpoints já usam (ADR 0005 §5) — dedup automático,
-  nenhuma estrutura nova — referenciado a partir do registro de
-  `last_save`. Fica para o PR que implementar esta etapa.
+  **Se o par não existe** — só o `post-tool-use` disparou pra esta
+  chamada (ex.: `pre-tool-use` não estava instalado ainda, falhou, ou
+  o processo caiu entre os dois) —, não há conteúdo fresco de "antes"
+  pra bracketar a edição com prova: a diferença contra o último
+  estado conhecido (que pode já estar velho) **cai para desconhecida**
+  — grava como `Author::External`, nunca como `Author::Ai` sem essa
+  prova, mesmo sabendo que uma ferramenta do agente rodou. É por isso
+  que `nas hooks install` (abaixo) sempre instala os dois juntos,
+  nunca um sem o outro — instalar só o `post-tool-use` degrada toda
+  edição pra "desconhecida" silenciosamente, o que anularia o ponto
+  desta seção. De qualquer forma, `record_last_save` ainda é chamado
+  nesse caminho (com o autor que foi de fato gravado, `External`) —
+  a issue #28 continua prevenindo duplicação no `nas-term`
+  independente do nível de certeza.
 - **Edições pelo shell continuam sem hook** (nenhum evento do Claude
   Code dispara quando ele roda `sed`, `cat >`, ou qualquer edição via
-  `Bash`) — continuam detectadas pelo disco como `Author::External`,
-  igual a hoje. Como melhoria futura, e só como **inferência, nunca
-  fato**: se um hook de `PostToolUse`/`SessionStart` tocou o mesmo
-  projeto pouco antes de uma mudança externa ser detectada, o
-  `nas-term` poderia anotar "provavelmente da sessão X" na barra de
-  status — sem nunca gravar isso como `Author::Ai` no journal, que
-  continua reservado pra autoria confirmada por um hook de verdade.
+  `Bash`) — continuam detectadas pelo disco como `Author::External`.
+  É exatamente o exemplo de **inferida** da §4: se um hook de
+  `SessionStart`/`PreToolUse`/`PostToolUse` tocou o mesmo projeto
+  pouco antes de uma mudança externa ser detectada sem nenhum hook de
+  arquivo cobrindo aquele caminho, o `nas-term`/a revisão podem anotar
+  "provavelmente sessão X" ao lado — nunca gravando isso como
+  `Author::Ai` no journal (§4): o autor registrado continua
+  `External`, só a certeza exibida muda de "desconhecida" pra
+  "inferida".
 - **Permissão**: `nas hook` nunca escreve no arquivo do projeto — só
   lê o que a ferramenta do Claude Code já escreveu, e escreve no
   histórico do nas. Pela classificação de risco da ADR 0006 §5, isso
   é `WriteHistory`: roda direto, sem pedir aprovação, do mesmo jeito
   que `checkpoint_create` já faz hoje.
 - **Instalação**: `nas hooks install` calcula o bloco que seria
-  acrescentado a `.claude/settings.json` do projeto (os dois eventos
-  acima, apontando pra `nas hook session-start`/`nas hook
-  post-tool-use`, usando `${CLAUDE_PROJECT_DIR}` pra achar o
-  binário), mostra o diff, e só grava com confirmação explícita.
+  acrescentado a `.claude/settings.json` do projeto (os três eventos
+  acima, sempre os três juntos — nunca só `post-tool-use` sozinho,
+  pelo motivo descrito acima —, apontando pra `nas hook
+  session-start`/`nas hook pre-tool-use`/`nas hook post-tool-use`,
+  usando `${CLAUDE_PROJECT_DIR}` pra achar o binário), mostra o diff,
+  e só grava com confirmação explícita.
   Nunca toca `.claude/settings.local.json` nem o `~/.claude/
   settings.json` do usuário sem ser essa a escolha explícita (fora de
   escopo decidir essa escolha agora — a primeira versão instala só no
@@ -242,9 +324,26 @@ histórico, grava, e termina.
   hook estar instalado** — o que já foi editado sem hook já está
   journalado como `External`; esta ADR não propõe reclassificar
   journal existente.
+- **Linhagem de um trecho** — uma tela ou comando mostrando a cadeia
+  de mudanças de um intervalo de texto (quem criou, quem alterou
+  depois, em ordem), ao estilo `git log -L`. Não é trabalho novo de
+  captura: o journal já guarda cada mudança por autor e intervalo
+  (ADR 0005 §1/§3), e a revisão (ADR 0008) já remapeia posição entre
+  transações de autores diferentes pra atribuir um trecho do texto
+  atual a quem o tocou (`attribute_hunk`/`map_pos`, ADR 0008 §3 e sua
+  seção "Arquitetura") — essa mesma composição, percorrida por
+  inteiro em vez de só contra o checkpoint de sessão, é o que uma
+  "linhagem" pediria. Fica como ideia registrada, não como etapa
+  desta ADR.
 
 ## Consequências
 
+- **O nas registra evidências de autoria, preserva a história das
+  mudanças e permite verificar a origem** — não "sabe quem fez tudo":
+  §4 já deixa explícito que boa parte do que chega como `External`
+  continua sem prova nenhuma (desconhecida) ou com só um indício
+  (inferida), e é isso, não onisciência, que a revisão e `Ctrl+t a`
+  mostram.
 - `nas-mcp` deixa de ser a aposta principal da fase 3, mas não é
   trabalho perdido: as etapas 3a/3c/3d/3e e a revisão (ADR 0008) são
   reaproveitadas inteiras pela observação — é o mesmo histórico,
