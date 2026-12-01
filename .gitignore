@@ -16,3 +16,4 @@
 /bench/resultados-historico-1c/*/
 
 __pycache__/
+.claude/settings.local.json
