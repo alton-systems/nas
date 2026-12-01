@@ -16,25 +16,29 @@ use nas_keys::Keymap;
 
 use crate::config::Config;
 use crate::error::ConfigError;
+use crate::theme::Theme;
 use crate::value::OptionValue;
-use crate::{keymap_layer, paths, toml_parse};
+use crate::{keymap_layer, paths, theme, toml_parse};
 
 /// O que uma carga completa produz, depois de validar tudo.
 #[derive(Debug)]
 pub struct Loaded {
     pub config: Config,
     pub keymap: Keymap,
-    /// Erros de uma camada que foi **isolada**, não fatal — hoje só
-    /// `.nas/config.toml` (projeto): se ele falhar, a carga inteira
-    /// ainda é `Ok`, com o padrão e o usuário aplicados, e o(s)
-    /// erro(s) do projeto aqui, pra quem chama mostrar na echo area
-    /// sem deixar de abrir.
+    pub theme: Theme,
+    /// Entradas não-fatais: erros de uma camada **isolada** (hoje só
+    /// `.nas/config.toml`, projeto — se ele falhar, a carga inteira
+    /// ainda é `Ok`, com o padrão e o usuário aplicados) e avisos
+    /// consultivos (ex.: `theme.toml` usando uma cor reservada de
+    /// estado, docs/decisions/0010-destaque-de-sintaxe.md §4) — pra
+    /// quem chama mostrar na echo area sem deixar de abrir.
     pub warnings: Vec<ConfigError>,
     /// Os caminhos efetivamente usados (existentes ou não) — pra
     /// `nas-term` saber quais arquivos, se salvos, devem disparar um
     /// recarregamento (ADR 0007, Parte 2, "Recarregar").
     pub user_config_path: Option<PathBuf>,
     pub user_keymap_path: Option<PathBuf>,
+    pub user_theme_path: Option<PathBuf>,
     pub project_config_path: Option<PathBuf>,
 }
 
@@ -64,6 +68,7 @@ pub fn load(
 
     let user_config_path = user_dir.map(|dir| dir.join("config.toml"));
     let user_keymap_path = user_dir.map(|dir| dir.join("keymap.toml"));
+    let user_theme_path = user_dir.map(|dir| dir.join("theme.toml"));
 
     if let Some(path) = &user_config_path
         && let Some(source) = read_if_exists(path, &mut fatal_errors)
@@ -75,6 +80,9 @@ pub fn load(
     }
 
     let user_keymap_source = user_keymap_path
+        .as_ref()
+        .and_then(|path| read_if_exists(path, &mut fatal_errors));
+    let user_theme_source = user_theme_path
         .as_ref()
         .and_then(|path| read_if_exists(path, &mut fatal_errors));
 
@@ -103,6 +111,20 @@ pub fn load(
         }
     };
 
+    let theme_file = user_theme_path
+        .clone()
+        .unwrap_or_else(|| Path::new("theme.toml").to_path_buf());
+    let theme = match theme::load_theme(&theme_file, user_theme_source.as_deref()) {
+        Ok((theme, theme_warnings)) => {
+            warnings.extend(theme_warnings);
+            Some(theme)
+        }
+        Err(err) => {
+            fatal_errors.push(err);
+            None
+        }
+    };
+
     if !fatal_errors.is_empty() {
         return Err(fatal_errors);
     }
@@ -110,9 +132,11 @@ pub fn load(
     Ok(Loaded {
         config: Config::from_values(&values),
         keymap: keymap.expect("sem erros fatais, o keymap deveria ter carregado"),
+        theme: theme.expect("sem erros fatais, o tema deveria ter carregado"),
         warnings,
         user_config_path,
         user_keymap_path,
+        user_theme_path,
         project_config_path,
     })
 }

@@ -1,0 +1,332 @@
+//! `theme.toml` — mapa escopo → estilo
+//! (docs/decisions/0010-destaque-de-sintaxe.md). Camada só de usuário,
+//! como `keymap.toml` (ADR 0007 §1/§4): não existe `theme.toml` de
+//! projeto — aparência é de quem edita, não do código. Aplicado por
+//! **campo**, por cima do tema embutido "console"
+//! ([`DEFAULT_THEME_TOML`]): `[comment]\nfg = "#112233"` troca só a
+//! cor, mantém o itálico que o padrão já declarava pra aquele escopo.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::error::ConfigError;
+
+/// As três cores reservadas pra estado — IA, falta revisar,
+/// alarme/negação (ADR 0010 §4). O tema padrão nunca as usa (teste
+/// `tema_padrao_nunca_usa_cor_reservada`, abaixo); um tema de usuário
+/// pode, mas `--check-config` e a abertura normal avisam (aviso,
+/// nunca erro — `load_theme` devolve isto em `warnings`, nunca em
+/// `Err`).
+pub const RESERVED_STATE_COLORS: [(u8, u8, u8); 3] = [
+    (0x6E, 0xA8, 0xFF), // azul — IA
+    (0xF2, 0xB7, 0x05), // amarelo — falta revisar
+    (0xFF, 0x6B, 0x5E), // vermelho — alarme/negação
+];
+
+/// Os escopos que um `theme.toml` pode declarar — `"text"` (texto
+/// normal, função/variável/resto) mais um por [`nas_syntax::Scope`]
+/// (este crate não depende de `nas-syntax`, então a lista é
+/// duplicada aqui; `nas-term`, que depende dos dois, é quem garante
+/// que elas combinam — ver o teste de integração lá).
+const SCOPE_KEYS: &[&str] = &[
+    "text", "comment", "keyword", "string", "number", "constant", "type", "heading", "code", "link",
+];
+
+/// O tema embutido "console" (item 3 do roadmap da etapa) — único
+/// tema de verdade hoje; um `theme.toml` de usuário só sobrescreve os
+/// campos que quiser, escopo por escopo.
+pub const DEFAULT_THEME_TOML: &str = r##"
+[text]
+fg = "#C9CDD2"
+
+[comment]
+fg = "#7A828E"
+italic = true
+
+[keyword]
+fg = "#E6E8EB"
+bold = true
+
+[string]
+fg = "#C9BFAE"
+
+[number]
+fg = "#B7C0CA"
+
+[constant]
+fg = "#B7C0CA"
+
+[type]
+fg = "#D6D9DD"
+
+[heading]
+bold = true
+
+[code]
+fg = "#C9BFAE"
+
+[link]
+underline = true
+"##;
+
+/// O estilo de um escopo — qualquer campo ausente de um
+/// `theme.toml` do usuário herda o que o padrão embutido já tinha
+/// pra aquele escopo (merge por campo, não por escopo inteiro).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Option<(u8, u8, u8)>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+/// O tema resolvido — padrão embutido com o `theme.toml` do usuário
+/// (se houver) aplicado por cima, campo a campo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theme {
+    styles: HashMap<String, Style>,
+}
+
+impl Theme {
+    /// O estilo do escopo `key` — a chave que `nas_syntax::Scope::key`
+    /// devolve, ou `"text"` pro texto normal. `Style::default()`
+    /// (nenhum destaque) se o tema não declarar nada pra ele.
+    pub fn style(&self, key: &str) -> Style {
+        self.styles.get(key).copied().unwrap_or_default()
+    }
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        load_theme(Path::new("theme.toml"), None)
+            .expect("DEFAULT_THEME_TOML embutido deveria ser válido")
+            .0
+    }
+}
+
+/// Carrega o tema: [`DEFAULT_THEME_TOML`] com `user_source` (se
+/// houver) aplicado por cima, campo a campo. `file` é só pra apontar
+/// erros/avisos — nunca lido aqui (quem chama já leu, como em
+/// `crate::loader`).
+pub(crate) fn load_theme(
+    file: &Path,
+    user_source: Option<&str>,
+) -> Result<(Theme, Vec<ConfigError>), ConfigError> {
+    let mut styles = parse_theme_toml(file, DEFAULT_THEME_TOML, &HashMap::new())
+        .expect("DEFAULT_THEME_TOML embutido deveria ser válido");
+
+    if let Some(user_source) = user_source {
+        // `&styles` (o padrão) é a base de cada escopo: um campo que
+        // o usuário não redeclarar continua o do padrão, não
+        // `Style::default()` — ver `parse_theme_toml`.
+        for (key, style) in parse_theme_toml(file, user_source, &styles)? {
+            styles.insert(key, style);
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for (key, style) in &styles {
+        if let Some(fg) = style.fg
+            && RESERVED_STATE_COLORS.contains(&fg)
+        {
+            warnings.push(ConfigError::new(
+                file,
+                format!(
+                    "o escopo {key:?} do tema usa uma cor reservada pra estado \
+                     (#{:02X}{:02X}{:02X}) — ver docs/decisions/0010-destaque-de-sintaxe.md §4",
+                    fg.0, fg.1, fg.2
+                ),
+            ));
+        }
+    }
+
+    Ok((Theme { styles }, warnings))
+}
+
+/// `base`: o estilo de cada escopo antes deste arquivo — a camada
+/// anterior (ADR 0007 §2). Um campo que `source` não declarar pra um
+/// escopo herda o de `base`, nunca `Style::default()`; um escopo que
+/// `source` nem menciona não entra no mapa devolvido (`load_theme` só
+/// sobrescreve o que `source` de fato tocou).
+fn parse_theme_toml(
+    file: &Path,
+    source: &str,
+    base: &HashMap<String, Style>,
+) -> Result<HashMap<String, Style>, ConfigError> {
+    let value: toml::Value = toml::from_str(source)
+        .map_err(|err| ConfigError::new(file, format!("TOML inválido: {err}")))?;
+    let table = value
+        .as_table()
+        .ok_or_else(|| ConfigError::new(file, "esperava uma tabela na raiz"))?;
+
+    let mut styles = HashMap::new();
+    for (scope, scope_value) in table {
+        if !SCOPE_KEYS.contains(&scope.as_str()) {
+            return Err(ConfigError::new(
+                file,
+                format!(
+                    "escopo de tema desconhecido: {scope:?} (veja \
+                     docs/decisions/0010-destaque-de-sintaxe.md)"
+                ),
+            ));
+        }
+        let fields = scope_value.as_table().ok_or_else(|| {
+            ConfigError::new(
+                file,
+                format!("{scope}: esperava uma tabela de estilo (fg/bold/italic/underline)"),
+            )
+        })?;
+
+        let mut style = base.get(scope).copied().unwrap_or_default();
+        for (field, field_value) in fields {
+            match field.as_str() {
+                "fg" => {
+                    let text = field_value.as_str().ok_or_else(|| {
+                        ConfigError::new(file, format!("{scope}.fg: esperava um texto"))
+                    })?;
+                    style.fg = Some(parse_hex_color(file, scope, text)?);
+                }
+                "bold" => style.bold = as_bool(file, scope, "bold", field_value)?,
+                "italic" => style.italic = as_bool(file, scope, "italic", field_value)?,
+                "underline" => style.underline = as_bool(file, scope, "underline", field_value)?,
+                other => {
+                    return Err(ConfigError::new(
+                        file,
+                        format!(
+                            "{scope}.{other}: campo de estilo desconhecido \
+                             (use fg, bold, italic ou underline)"
+                        ),
+                    ));
+                }
+            }
+        }
+        styles.insert(scope.clone(), style);
+    }
+    Ok(styles)
+}
+
+fn as_bool(
+    file: &Path,
+    scope: &str,
+    field: &str,
+    value: &toml::Value,
+) -> Result<bool, ConfigError> {
+    value
+        .as_bool()
+        .ok_or_else(|| ConfigError::new(file, format!("{scope}.{field}: esperava um booleano")))
+}
+
+fn parse_hex_color(file: &Path, scope: &str, text: &str) -> Result<(u8, u8, u8), ConfigError> {
+    let invalid = || {
+        ConfigError::new(
+            file,
+            format!("{scope}.fg: esperava uma cor no formato \"#RRGGBB\", recebeu {text:?}"),
+        )
+    };
+    let hex = text.strip_prefix('#').ok_or_else(invalid)?;
+    if hex.len() != 6 {
+        return Err(invalid());
+    }
+    let byte = |slice: &str| u8::from_str_radix(slice, 16).map_err(|_| invalid());
+    Ok((byte(&hex[0..2])?, byte(&hex[2..4])?, byte(&hex[4..6])?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file() -> &'static Path {
+        Path::new("theme.toml")
+    }
+
+    #[test]
+    fn tema_padrao_nunca_usa_cor_reservada() {
+        let (theme, warnings) = load_theme(file(), None).expect("padrão deveria carregar");
+        assert!(warnings.is_empty());
+        for key in SCOPE_KEYS {
+            let style = theme.style(key);
+            if let Some(fg) = style.fg {
+                assert!(
+                    !RESERVED_STATE_COLORS.contains(&fg),
+                    "escopo {key:?} do tema padrão usa uma cor reservada de estado"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tema_padrao_tem_os_valores_do_item_3_do_roadmap() {
+        let theme = Theme::default();
+        assert_eq!(
+            theme.style("comment"),
+            Style {
+                fg: Some((0x7A, 0x82, 0x8E)),
+                italic: true,
+                ..Style::default()
+            }
+        );
+        assert_eq!(
+            theme.style("keyword"),
+            Style {
+                fg: Some((0xE6, 0xE8, 0xEB)),
+                bold: true,
+                ..Style::default()
+            }
+        );
+        assert_eq!(
+            theme.style("text"),
+            Style {
+                fg: Some((0xC9, 0xCD, 0xD2)),
+                ..Style::default()
+            }
+        );
+        assert_eq!(
+            theme.style("link"),
+            Style {
+                underline: true,
+                ..Style::default()
+            }
+        );
+        // Escopo sem destaque nenhum (função, variável, "o resto") —
+        // nenhum escopo do item 3 cobre isto de propósito.
+        assert_eq!(theme.style("function"), Style::default());
+    }
+
+    #[test]
+    fn usuario_sobrescreve_so_o_campo_que_declarar() {
+        let (theme, warnings) =
+            load_theme(file(), Some("[comment]\nfg = \"#112233\"\n")).expect("deveria carregar");
+        assert!(warnings.is_empty());
+        let comment = theme.style("comment");
+        assert_eq!(comment.fg, Some((0x11, 0x22, 0x33)));
+        // `italic` não foi redeclarado — continua o do padrão.
+        assert!(comment.italic);
+    }
+
+    #[test]
+    fn usuario_pode_usar_cor_reservada_mas_gera_aviso() {
+        let (theme, warnings) =
+            load_theme(file(), Some("[comment]\nfg = \"#6EA8FF\"\n")).expect("deveria carregar");
+        assert_eq!(theme.style("comment").fg, Some((0x6E, 0xA8, 0xFF)));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("cor reservada"));
+    }
+
+    #[test]
+    fn escopo_desconhecido_e_erro_fatal() {
+        let err = load_theme(file(), Some("[funcao]\nfg = \"#112233\"\n")).unwrap_err();
+        assert!(err.message.contains("escopo de tema desconhecido"));
+    }
+
+    #[test]
+    fn campo_desconhecido_e_erro_fatal() {
+        let err = load_theme(file(), Some("[comment]\nbackground = \"#112233\"\n")).unwrap_err();
+        assert!(err.message.contains("campo de estilo desconhecido"));
+    }
+
+    #[test]
+    fn cor_em_formato_invalido_e_erro_fatal() {
+        let err = load_theme(file(), Some("[comment]\nfg = \"vermelho\"\n")).unwrap_err();
+        assert!(err.message.contains("esperava uma cor"));
+    }
+}

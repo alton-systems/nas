@@ -58,6 +58,15 @@ pub(crate) fn options() -> Vec<OptionSpec> {
             project_allowed: false,
             parse: parse_bool,
         },
+        // Destaque de sintaxe (docs/decisions/0010-destaque-de-sintaxe.md)
+        // — sobre quem está editando, não sobre o projeto, mesma razão de
+        // `line_numbers`: por isso `project_allowed: false`.
+        OptionSpec {
+            name: "syntax",
+            default: OptionValue::Bool(true),
+            project_allowed: false,
+            parse: parse_bool,
+        },
     ]
 }
 
