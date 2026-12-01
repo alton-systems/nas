@@ -7,6 +7,7 @@ mod hooks_install;
 mod logging;
 mod palette;
 mod ui;
+mod wrap;
 
 use std::io::{self, Write as _};
 use std::sync::{Arc, Mutex};
