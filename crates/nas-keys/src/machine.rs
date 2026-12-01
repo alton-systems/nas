@@ -315,6 +315,13 @@ pub enum Action {
     /// que fazer com isto — mesma ideia de tecla válida sem alvo que
     /// já existe noutros compostos (ADR 0008 §4).
     GotoHunk,
+    /// `M-w`, em `[insert]`/`[visual]` (docs/decisions/0011-quebra-de-linha.md
+    /// §1/§4) — liga/desliga a quebra de linha visual só no buffer
+    /// atual, por cima do que `config.toml` (`wrap`) já decidiu.
+    /// Classe alternar (Alt): "ligado"/"desligado" são as duas coisas
+    /// entre as quais se alterna, do mesmo jeito que `Alt+Espaço` já
+    /// alterna Insert/Visual — docs/keys.md §4.
+    ToggleWrap,
 }
 
 impl Action {
@@ -350,6 +357,7 @@ impl Action {
             Action::ReviewNextFile => "review-next-file",
             Action::ReviewPrevFile => "review-prev-file",
             Action::GotoHunk => "goto-hunk",
+            Action::ToggleWrap => "toggle-wrap",
             Action::DeleteForward
             | Action::DeleteBackward
             | Action::InsertChar(_)
@@ -1273,6 +1281,25 @@ mod tests {
             machine.handle_key(Key::char('j'), false),
             vec![Action::MoveLeft]
         );
+    }
+
+    #[test]
+    fn alt_w_liga_desliga_a_quebra_em_insert_e_visual() {
+        let mut machine = Machine::new();
+        assert_eq!(machine.state(), ModalState::Visual);
+        assert_eq!(
+            machine.handle_key(Key::alt_char('w'), false),
+            vec![Action::ToggleWrap]
+        );
+        // o estado não muda — é só uma ação, não uma troca de modo.
+        assert_eq!(machine.state(), ModalState::Visual);
+
+        machine.handle_key(Key::enter(), false); // Insert
+        assert_eq!(
+            machine.handle_key(Key::alt_char('w'), false),
+            vec![Action::ToggleWrap]
+        );
+        assert_eq!(machine.state(), ModalState::Insert);
     }
 
     #[test]

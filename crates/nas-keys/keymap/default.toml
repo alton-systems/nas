@@ -42,10 +42,12 @@
 
 [insert]
 "M-SPC" = "enter-visual"
+"M-w" = "toggle-wrap"
 
 [visual]
 RET = "enter-insert"
 "M-SPC" = "enter-insert"
+"M-w" = "toggle-wrap"
 
 # Navegação por caractere/linha (j k l ; = esquerda baixo cima direita)
 j = "move-left"
@@ -236,3 +238,4 @@ hunk-backward = "até o trecho anterior"
 file-forward = "até o próximo arquivo"
 file-backward = "até o arquivo anterior"
 goto-hunk = "ir até o trecho atual"
+toggle-wrap = "ligar/desligar a quebra de linha visual"
