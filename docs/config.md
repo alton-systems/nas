@@ -66,8 +66,9 @@ de qualquer valor ser aplicado:
 | `indent_with_spaces` | booleano | `false` | **sim** | Se `Tab` insere `tab_width` espaços (`true`) ou um caractere de tabulação (`false`, o que o nas já fazia antes desta opção existir). |
 | `line_numbers` | booleano | `true` | não | Se a régua de números de linha aparece à esquerda do texto. |
 | `syntax` | booleano | `true` | não | Se o destaque de sintaxe (`theme.toml`, abaixo) é aplicado. Desligada, nenhuma extensão destaca nada. |
+| `wrap` | `"auto"` \| `"on"` \| `"off"` | `"auto"` | não | Quebra de linha visual (docs/decisions/0011-quebra-de-linha.md) — `"auto"` liga em `.md`/`.txt`, desliga no resto; `"on"`/`"off"` forçam um lado em qualquer arquivo. `M-w` (ver `docs/keys.md`) liga/desliga por cima disto, só na sessão atual. |
 
-`keyboard_layout`, `line_numbers` e `syntax` não valem em
+`keyboard_layout`, `line_numbers`, `syntax` e `wrap` não valem em
 `.nas/config.toml` (ver "Projeto é restrito" abaixo) — são sobre
 quem está editando, não sobre o projeto.
 
@@ -107,6 +108,7 @@ keyboard_layout = "qwerty-abnt"
 tab_width = 2
 indent_with_spaces = true
 line_numbers = true
+wrap = "on"
 ```
 
 ```toml

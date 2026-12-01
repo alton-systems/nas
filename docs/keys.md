@@ -153,6 +153,24 @@ sentido para a unidade (ex.: `w k`) não faz nada — a unidade é
 cancelada, como um prefixo. `p` sozinho (sem Shift) é reservado e não
 faz nada — ver §6.
 
+**Com a quebra de linha visual ligada** (`wrap`/`M-w`,
+docs/decisions/0011-quebra-de-linha.md §4), `k`/`l` (`move-down`/
+`move-up`) andam por linha **visual**, não lógica — como `gj`/`gk` do
+Vim: o natural pra ler um parágrafo quebrado em várias linhas da tela.
+`J`/`:` (início/fim de linha) e `K`/`L` (início/fim do arquivo)
+continuam pela linha **lógica**, sem mudança nenhuma. A barra de
+status sempre mostra linha:coluna **lógicas**, quebra ligada ou não.
+Sem a quebra ligada, `k`/`l` continuam exatamente como antes desta
+ADR.
+
+`Page Down`/`Page Up` (sem modificador) movem o cursor por uma tela
+inteira, preservando a coluna — tratadas direto em `nas-term`
+(`App::handle_key`), nunca pelo `nas-keys`: o tamanho de "uma página"
+é o tamanho do terminal, que a máquina modal não tem como conhecer
+(ela é terminal-agnóstica de propósito, igual a Ctrl/`Shift+Espaço`,
+resolvidos antes dela pelo mesmo motivo). Funcionam em qualquer
+estado que tenha um documento na tela.
+
 ### 5.2 Verbos e ações (estado Visual)
 
 | Tecla | Significado | Sem seleção | Com seleção |
@@ -301,6 +319,7 @@ janelas, a mesma ideia aplicada à tela:
 | Atalho | Ação |
 |---|---|
 | `Alt+Espaço` | alterna entre Insert e Visual (texto ↔ comando) |
+| `Alt+w` | alterna a quebra de linha visual (ligada ↔ desligada), só no buffer atual — docs/decisions/0011-quebra-de-linha.md §1 |
 | `Alt+j` / `Alt+;` / `Alt+k` / `Alt+l` | ir para a janela à esquerda / direita / abaixo / acima (reservado) |
 
 O nas ainda não tem janelas: `Alt+direção` fica só documentado — ver
