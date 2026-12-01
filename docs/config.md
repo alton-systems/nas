@@ -13,6 +13,7 @@ hoje — nada muda até você criar um dos arquivos abaixo.
 ```
 $XDG_CONFIG_HOME/nas/config.toml    # opções de comportamento, usuário
 $XDG_CONFIG_HOME/nas/keymap.toml    # atalhos, usuário
+$XDG_CONFIG_HOME/nas/theme.toml     # destaque de sintaxe, usuário
 <raiz-do-projeto>/.nas/config.toml  # opções de comportamento, projeto (restrito)
 ```
 
@@ -22,8 +23,8 @@ $XDG_CONFIG_HOME/nas/keymap.toml    # atalhos, usuário
 histórico já identifica: a raiz do repositório Git, se houver um, ou
 o diretório onde o nas foi iniciado.
 
-**Não existe `keymap.toml` de projeto.** Atalhos são seus, não do
-código que você está editando.
+**Não existe `keymap.toml` nem `theme.toml` de projeto.** Atalhos e
+destaque de sintaxe são seus, não do código que você está editando.
 
 ## Ordem de prioridade
 
@@ -41,12 +42,12 @@ seu `~/.config/nas/config.toml` tenha definido continua valendo.
 Cada camada é lida e validada **por inteiro e separadamente** antes
 de qualquer valor ser aplicado:
 
-- `config.toml`/`keymap.toml` do usuário são a única camada de
-  verdade que a abertura normal do nas tem. Se qualquer um dos dois
-  tiver um erro, **nada** é aplicado — a configuração em uso continua
-  a mesma de antes (na abertura, o padrão embutido do nas) — e o(s)
-  erro(s) aparece(m) na echo area, com arquivo, linha e coluna quando
-  fizer sentido.
+- `config.toml`/`keymap.toml`/`theme.toml` do usuário são a única
+  camada de verdade que a abertura normal do nas tem. Se qualquer um
+  dos três tiver um erro, **nada** é aplicado — a configuração em uso
+  continua a mesma de antes (na abertura, o padrão embutido do nas) —
+  e o(s) erro(s) aparece(m) na echo area, com arquivo, linha e coluna
+  quando fizer sentido.
 - `.nas/config.toml` (projeto) é **isolado**: um erro nele nunca
   descarta a configuração do usuário. Só a camada de projeto é
   ignorada (fica valendo padrão + usuário); o erro ainda aparece na
@@ -64,10 +65,11 @@ de qualquer valor ser aplicado:
 | `tab_width` | inteiro, 1 a 16 | `4` | **sim** | Quantas colunas `Tab` insere, quando `indent_with_spaces` for `true`. Com `indent_with_spaces = false` (o padrão), esta opção não tem efeito — `Tab` insere um caractere de tabulação, não espaços. |
 | `indent_with_spaces` | booleano | `false` | **sim** | Se `Tab` insere `tab_width` espaços (`true`) ou um caractere de tabulação (`false`, o que o nas já fazia antes desta opção existir). |
 | `line_numbers` | booleano | `true` | não | Se a régua de números de linha aparece à esquerda do texto. |
+| `syntax` | booleano | `true` | não | Se o destaque de sintaxe (`theme.toml`, abaixo) é aplicado. Desligada, nenhuma extensão destaca nada. |
 
-`keyboard_layout` e `line_numbers` não valem em `.nas/config.toml`
-(ver "Projeto é restrito" abaixo) — são sobre quem está editando, não
-sobre o projeto.
+`keyboard_layout`, `line_numbers` e `syntax` não valem em
+`.nas/config.toml` (ver "Projeto é restrito" abaixo) — são sobre
+quem está editando, não sobre o projeto.
 
 ### Projeto é restrito
 
@@ -171,21 +173,78 @@ z = "move-left"      # e liga no lugar dele
 m = false            # desliga Ctrl+t m (histórico de mensagens)
 ```
 
+## `theme.toml`
+
+Destaque de sintaxe (`docs/decisions/0010-destaque-de-sintaxe.md`) —
+um mapa escopo → estilo, aplicado **por cima** do tema embutido
+"console", **campo a campo**: uma tabela só com `fg` troca a cor e
+mantém qualquer `bold`/`italic`/`underline` que o padrão já declarava
+pra aquele escopo.
+
+### Escopos e o tema "console" (padrão)
+
+| Escopo | Estilo padrão | Onde aparece |
+|---|---|---|
+| `text` | `fg = "#C9CDD2"` | Texto normal — função, variável, o resto |
+| `comment` | `fg = "#7A828E"`, `italic` | Comentário (Rust, TOML) |
+| `keyword` | `fg = "#E6E8EB"`, `bold` | Palavra-chave (Rust) |
+| `string` | `fg = "#C9BFAE"` | String (Rust, TOML) |
+| `number` | `fg = "#B7C0CA"` | Número (Rust, TOML) |
+| `constant` | `fg = "#B7C0CA"` | Booleano (Rust, TOML) |
+| `type` | `fg = "#D6D9DD"` | Tipo (Rust) |
+| `heading` | `bold` | Título (Markdown) |
+| `code` | `fg = "#C9BFAE"` | Bloco/span de código (Markdown) |
+| `link` | `underline` | Link (Markdown) |
+
+Cada campo de um estilo é um destes quatro: `fg` (texto no formato
+`"#RRGGBB"`), `bold`, `italic`, `underline` (os três últimos,
+booleanos). Um escopo ou campo fora dessa lista é um **erro de
+validação** (o arquivo inteiro falha a carregar), não um valor
+ignorado em silêncio.
+
+### Cores reservadas pra estado
+
+Azul `#6EA8FF` (IA), amarelo `#F2B705` (falta revisar) e vermelho
+`#FF6B5E` (alarme/negação) nunca aparecem no tema padrão. Um
+`theme.toml` seu pode usá-las — não é proibido — mas `nas
+--check-config` e a abertura normal avisam (aviso, nunca erro):
+
+```
+/home/alguem/.config/nas/theme.toml: o escopo "comment" do tema usa uma cor reservada pra estado (#6EA8FF) — ver docs/decisions/0010-destaque-de-sintaxe.md §4
+```
+
+### Exemplo
+
+```toml
+# ~/.config/nas/theme.toml
+[comment]
+fg = "#5C6370"   # só a cor muda — continua itálico, do padrão
+
+[heading]
+bold = true
+underline = true   # título de Markdown também sublinhado
+```
+
+**Não existe `theme.toml` de projeto** — mesma razão de não existir
+`keymap.toml` de projeto (ver "Onde os arquivos ficam", acima).
+
 ## Recarregar
 
-Salvar `config.toml` ou `keymap.toml` de dentro do próprio nas
-recarrega as duas camadas de dados automaticamente — a mesma regra
-de tudo ou nada: se o que você acabou de salvar (ou qualquer outra
-camada) tiver um erro, a configuração em uso **não muda**, e o erro
-aparece na echo area; sem erro, a configuração nova (e o keymap,
-se foi o que mudou) entra em vigor na hora, sem precisar reiniciar o
-nas.
+Salvar `config.toml`, `keymap.toml` ou `theme.toml` de dentro do
+próprio nas recarrega as três camadas de dados automaticamente — a
+mesma regra de tudo ou nada: se o que você acabou de salvar (ou
+qualquer outra camada) tiver um erro, a configuração em uso **não
+muda**, e o erro aparece na echo area; sem erro, a configuração nova
+(keymap e/ou tema, o que tiver mudado) entra em vigor na hora, sem
+precisar reiniciar o nas.
 
 ## `nas --check-config`
 
-Valida `config.toml`/`keymap.toml` (usuário e, se você estiver numa
-raiz de projeto, `.nas/config.toml`) sem abrir nenhum terminal —
-imprime os erros, se houver, e sai com um código diferente de zero:
+Valida `config.toml`/`keymap.toml`/`theme.toml` (usuário e, se você
+estiver numa raiz de projeto, `.nas/config.toml`) sem abrir nenhum
+terminal — imprime os erros, se houver, e sai com um código
+diferente de zero. Avisos (como o de cor reservada, acima) aparecem
+mesmo numa configuração válida, sem mudar o código de saída:
 
 ```sh
 $ nas --check-config
@@ -197,6 +256,12 @@ $ nas --check-config
 /home/alguem/.config/nas/config.toml:3:13: tab_width: esperava um número entre 1 e 16, recebeu 99
 $ echo $?
 1
+
+$ nas --check-config
+Configuração válida.
+/home/alguem/.config/nas/theme.toml: o escopo "comment" do tema usa uma cor reservada pra estado (#6EA8FF) — ver docs/decisions/0010-destaque-de-sintaxe.md §4
+$ echo $?
+0
 ```
 
 Útil pra checar antes de editar na mão (ou num hook de pre-commit,
@@ -204,9 +269,10 @@ se você versiona sua configuração).
 
 ## `nas --no-config`
 
-Abre ignorando `config.toml`, `keymap.toml` e `.nas/config.toml` por
-completo — só o padrão embutido do nas, como se nenhum arquivo de
-configuração existisse. Nenhum deles é lido, nem validado.
+Abre ignorando `config.toml`, `keymap.toml`, `theme.toml` e
+`.nas/config.toml` por completo — só o padrão embutido do nas, como
+se nenhum arquivo de configuração existisse. Nenhum deles é lido,
+nem validado.
 
 É a saída pra quando a própria configuração deixa o nas inutilizável
 — um `keymap.toml` que desligou o atalho que você precisava pra
