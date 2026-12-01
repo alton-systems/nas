@@ -88,6 +88,28 @@ desta etapa.
   `tool_input.notebook_path`, não `tool_input.file_path` como as
   outras três — o hook aceita os dois nomes.
 
+## Chave de histórico: caminho canônico
+
+Toda chave de arquivo que o `nas hook` grava (journal, `last_save`,
+`originals`) é o caminho **canônico absoluto** — segue links
+simbólicos e normaliza `..`, mesmo pra um caminho que ainda não existe
+(o `Write` de um arquivo novo). O `nas-term` usa a mesma regra pra
+achar um buffer já aberto a partir dessa chave (revisar um trecho da
+IA, restaurar um checkpoint, ou reabrir o mesmo arquivo por outro
+caminho) — sem isto, abrir um arquivo por um caminho relativo ou que
+atravessa um link simbólico faria o `nas-term` não reconhecer o seu
+próprio buffer como o mesmo arquivo que o hook (ou um checkpoint)
+já conhecia.
+
+Histórico gravado **antes** desta correção pode ter entradas com a
+chave antiga (o caminho como foi digitado, não canonicalizado). Não
+há migração: essas entradas continuam legíveis (`Ctrl+t a`/`Ctrl+t v`
+ainda leem o journal inteiro), só não se juntam automaticamente a uma
+entrada nova do mesmo arquivo gravada com a chave canônica — na
+prática, isso só importa pra um projeto cujo caminho (ou o de algum
+arquivo aberto nele) envolvia um link simbólico ou um caminho relativo
+distinto antes desta etapa.
+
 ## Falhar aberto e rápido
 
 `nas hook` nunca impede uma edição do agente: sempre termina com
