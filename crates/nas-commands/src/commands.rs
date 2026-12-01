@@ -874,9 +874,11 @@ fn checkpoint_restore(
             ))
         })?;
 
+    let canonical_root = ctx.workspace.canonical_root()?;
     let author = ctx.author.clone();
     let report = nas_history::restore(
         &history_dir,
+        &canonical_root,
         &checkpoint,
         author,
         nas_history::now_unix(),
@@ -2133,6 +2135,65 @@ mod tests {
         );
     }
 
+    /// Bug "chaves legadas": uma chave relativa (de antes da chave
+    /// canônica) e uma absoluta fora da raiz do projeto, já
+    /// rastreadas em `originals/` antes desta sessão começar, não
+    /// deveriam entrar no checkpoint automático de sessão — ele copia
+    /// todo `originals::list`, e sem o filtro essas duas chaves
+    /// apareceriam em toda revisão desta sessão, mesmo não tendo nada
+    /// a ver com ela.
+    #[test]
+    fn checkpoint_de_sessao_ignora_chaves_legadas_invalidas() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = write(dir.path(), "a.txt", "ola");
+        let mut ws = workspace(dir.path());
+        let history_dir = ws.history_dir().expect("history_dir").to_path_buf();
+        // Chaves já rastreadas antes desta sessão, de um jeito que
+        // `nas_history::is_valid_project_key` nunca produziria hoje.
+        nas_history::ensure_tracked(&history_dir, "legado.rs", None).expect("rastrear legado");
+        nas_history::ensure_tracked(&history_dir, "/fora/da/raiz/sample.txt", Some(b"outro"))
+            .expect("rastrear fora da raiz");
+
+        let author = Author::Ai {
+            agent: "claude-code".to_string(),
+            session: "s1".to_string(),
+        };
+        let mut context = ctx(&mut ws, author.clone());
+        let mut registry = Registry::new();
+        register_all(&mut registry);
+        let path_str = path.to_string_lossy().into_owned();
+
+        registry
+            .run(
+                "open_file",
+                &mut context,
+                serde_json::json!({ "path": path_str }),
+            )
+            .expect("abrir");
+        registry
+            .run(
+                "edit",
+                &mut context,
+                serde_json::json!({ "path": path_str, "old_text": "ola", "new_text": "oi", "save": false }),
+            )
+            .expect("editar");
+
+        let checkpoints = nas_history::list_checkpoints(&history_dir).expect("listar checkpoints");
+        let session_checkpoint = checkpoints
+            .iter()
+            .find(|c| c.automatic && c.author == author)
+            .expect("deveria existir o checkpoint de sessão");
+        let paths: Vec<&str> = session_checkpoint
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            !paths.contains(&"legado.rs") && !paths.contains(&"/fora/da/raiz/sample.txt"),
+            "chaves inválidas não deveriam entrar no checkpoint de sessão: {paths:?}"
+        );
+    }
+
     /// ADR 0006 §6 (etapa 3e): o autor é `Author::User`, nunca ganha
     /// o checkpoint automático de sessão — só sessão de IA tem um.
     #[test]
@@ -2234,8 +2295,13 @@ mod tests {
             std::env::set_var("XDG_DATA_HOME", trash_home.path());
         }
 
+        let canonical_root = context
+            .workspace
+            .canonical_root()
+            .expect("canonicalizar raiz");
         let report = nas_history::restore(
             &history_dir,
+            &canonical_root,
             &session_checkpoint,
             Author::User,
             nas_history::now_unix(),

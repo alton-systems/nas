@@ -270,7 +270,10 @@ type SessionCheckpointPlan = (PathBuf, String, Author, Vec<(String, Vec<u8>)>);
 /// efeito que de fato muda algo (ADR 0006 §6, etapa 3e): captura, pra
 /// criar depois do sucesso, o checkpoint automático "antes da sessão
 /// de `<agent>`" — todo arquivo já rastreado (buffer aberto, se
-/// houver; senão o disco), do mesmo jeito que `checkpoint_create`
+/// houver; senão o disco) que ainda seja uma chave válida pra este
+/// projeto (`nas_history::is_valid_project_key` — uma chave relativa,
+/// de antes da chave canônica, ou de um arquivo fora da raiz nunca
+/// entra; bug "chaves legadas"), do mesmo jeito que `checkpoint_create`
 /// (§1). `None` se não se aplica: efeito que não muda nada
 /// (`Pure`/`ReadFile`/`WriteHistory`), autor que não é `Author::Ai`
 /// (só sessão de IA tem esse checkpoint — ADR 0006 §6), sem
@@ -289,9 +292,21 @@ fn prepare_session_checkpoint(
     if session_checkpoint_exists(&history_dir, &ctx.author) {
         return None;
     }
+    let canonical_root = ctx.workspace.canonical_root().ok()?;
     let files = nas_history::list_tracked(&history_dir)
         .unwrap_or_default()
         .iter()
+        .filter(|entry| {
+            let valid = nas_history::is_valid_project_key(&canonical_root, &entry.path);
+            if !valid {
+                tracing::debug!(
+                    key = %entry.path,
+                    root = %canonical_root.display(),
+                    "checkpoint de sessão: chave de histórico inválida pra este projeto, ignorada"
+                );
+            }
+            valid
+        })
         .filter_map(|entry| {
             let content = ctx.workspace.current_content_for(&entry.path)?;
             Some((entry.path.clone(), content))

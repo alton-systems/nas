@@ -55,9 +55,16 @@ pub use hook_pending::{
     PendingEdit, count_pending, purge_stale_pending, record_pending, take_pending,
 };
 pub use journal::{Journal, JournalEntry, file_history, journal_path, now_unix, read_entries};
-pub use last_save::{LastSave, get_last_save, record_last_save};
-pub use originals::{OriginalEntry, ensure_tracked, get as get_tracked, list as list_tracked};
-pub use path::canonicalize_lenient;
+pub use last_save::{
+    LastSave, get_last_save, list as list_last_saves, record_last_save, remove as remove_last_save,
+};
+pub use originals::{
+    OriginalEntry, ensure_tracked, get as get_tracked, list as list_tracked,
+    remove as remove_tracked,
+};
+pub use path::{
+    InvalidKeyReason, canonicalize_lenient, is_valid_project_key, validate_project_key,
+};
 pub use permissions::{
     PermissionDecision, PermissionDecisionEntry, PermissionSource, PermissionsError,
     PermissionsPolicy, ensure_template as ensure_permissions_template, load as load_permissions,

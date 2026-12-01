@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::author::Author;
 use crate::checkpoint::{self, CheckpointManifest};
 use crate::originals;
+use crate::path::is_valid_project_key;
 
 /// O que [`restore`] precisa de quem chama: como ler o conteúdo atual
 /// de um caminho (pra montar o checkpoint automático "antes de
@@ -71,14 +72,28 @@ pub struct RestoreReport {
 ///
 /// Nenhum erro de gravação é ignorado — cada arquivo que falhar
 /// aparece em `RestoreReport::failed`, com o motivo.
+///
+/// `project_root` (já canônica — `ProjectId::root`) filtra toda chave
+/// envolvida (de `originals` e do próprio manifesto) por
+/// `crate::path::is_valid_project_key` antes de tocar nela — uma
+/// chave inválida (relativa, de antes da chave canônica, ou de um
+/// arquivo fora da raiz) é só ignorada (nunca escrita, nunca jogada
+/// na lixeira), nem aparece em `RestoreReport`; o bug "chaves
+/// legadas" é exatamente isto: sem o filtro, restaurar recriaria um
+/// arquivo no lugar errado a partir de uma chave que nunca deveria
+/// ter sido rastreada pra este projeto.
 pub fn restore(
     history_dir: &Path,
+    project_root: &Path,
     checkpoint: &CheckpointManifest,
     author: Author,
     now: u64,
     target: &mut impl RestoreTarget,
 ) -> io::Result<RestoreReport> {
-    let tracked = originals::list(history_dir)?;
+    let tracked: Vec<_> = originals::list(history_dir)?
+        .into_iter()
+        .filter(|entry| valid_or_log(project_root, &entry.path))
+        .collect();
 
     let pre_restore_files: Vec<(String, Vec<u8>)> = tracked
         .iter()
@@ -119,7 +134,11 @@ pub fn restore(
         }
     }
 
-    for file in &checkpoint.files {
+    for file in checkpoint
+        .files
+        .iter()
+        .filter(|file| valid_or_log(project_root, &file.path))
+    {
         let Some(hash) = &file.content_hash else {
             report.skipped.push(file.path.clone());
             continue;
@@ -134,6 +153,22 @@ pub fn restore(
     }
 
     Ok(report)
+}
+
+/// `is_valid_project_key`, com um `tracing::debug!` no caminho de
+/// rejeição — pra toda chave ignorada por [`restore`] deixar rastro
+/// no log de arquivo (nunca na tela), em vez de desaparecer em
+/// silêncio.
+fn valid_or_log(project_root: &Path, key: &str) -> bool {
+    let valid = is_valid_project_key(project_root, key);
+    if !valid {
+        tracing::debug!(
+            key,
+            root = %project_root.display(),
+            "restaurar checkpoint: chave de histórico inválida pra este projeto, ignorada"
+        );
+    }
+    valid
 }
 
 /// O conteúdo de um objeto do histórico como texto — `None` se não
@@ -174,58 +209,89 @@ mod tests {
         }
     }
 
+    /// Uma chave absoluta dentro de uma raiz de projeto de teste —
+    /// `restore` (revisão do bug "chaves legadas") só considera uma
+    /// chave assim válida; os testes deste módulo não usam mais
+    /// `"a.txt"` cru como chave, pra continuar exercitando o filtro
+    /// de verdade (não só confiar que ele deixa passar qualquer
+    /// coisa).
+    fn key(root: &Path, name: &str) -> String {
+        root.join(name).display().to_string()
+    }
+
     #[test]
     fn restaura_arquivos_do_checkpoint_e_joga_na_lixeira_o_que_nao_existia_antes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
         let dir = tempfile::tempdir().unwrap();
+        let a = key(root, "a.txt");
+        let b = key(root, "b.txt");
 
-        originals::ensure_tracked(dir.path(), "a.txt", Some(b"original")).unwrap();
+        originals::ensure_tracked(dir.path(), &a, Some(b"original")).unwrap();
         let checkpoint = checkpoint::create(
             dir.path(),
             "cp1",
             Author::User,
             100,
             false,
-            &[("a.txt".to_string(), b"v1".to_vec())],
+            &[(a.clone(), b"v1".to_vec())],
         )
         .unwrap()
         .manifest;
         // "b.txt" só passa a ser rastreado *depois* de cp1 — não
         // aparece no manifesto dele.
-        originals::ensure_tracked(dir.path(), "b.txt", None).unwrap();
+        originals::ensure_tracked(dir.path(), &b, None).unwrap();
 
         let mut target = FakeTarget(HashMap::from([
-            ("a.txt".to_string(), "v1 mudado".to_string()),
-            ("b.txt".to_string(), "arquivo novo".to_string()),
+            (a.clone(), "v1 mudado".to_string()),
+            (b.clone(), "arquivo novo".to_string()),
         ]));
 
-        let report = restore(dir.path(), &checkpoint, Author::User, 200, &mut target).unwrap();
+        let report = restore(
+            dir.path(),
+            root,
+            &checkpoint,
+            Author::User,
+            200,
+            &mut target,
+        )
+        .unwrap();
 
-        assert_eq!(report.restored, vec!["a.txt".to_string()]);
-        assert_eq!(report.trashed, vec!["b.txt".to_string()]);
+        assert_eq!(report.restored, vec![a.clone()]);
+        assert_eq!(report.trashed, vec![b.clone()]);
         assert!(report.failed.is_empty());
-        assert_eq!(target.0.get("a.txt").unwrap(), "v1");
+        assert_eq!(target.0.get(&a).unwrap(), "v1");
     }
 
     #[test]
     fn cria_checkpoint_automatico_antes_de_restaurar_com_o_estado_atual() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
         let dir = tempfile::tempdir().unwrap();
-        originals::ensure_tracked(dir.path(), "a.txt", Some(b"original")).unwrap();
+        let a = key(root, "a.txt");
+
+        originals::ensure_tracked(dir.path(), &a, Some(b"original")).unwrap();
         let checkpoint = checkpoint::create(
             dir.path(),
             "cp1",
             Author::User,
             100,
             false,
-            &[("a.txt".to_string(), b"v1".to_vec())],
+            &[(a.clone(), b"v1".to_vec())],
         )
         .unwrap()
         .manifest;
 
-        let mut target = FakeTarget(HashMap::from([(
-            "a.txt".to_string(),
-            "v1 mudado".to_string(),
-        )]));
-        restore(dir.path(), &checkpoint, Author::User, 200, &mut target).unwrap();
+        let mut target = FakeTarget(HashMap::from([(a, "v1 mudado".to_string())]));
+        restore(
+            dir.path(),
+            root,
+            &checkpoint,
+            Author::User,
+            200,
+            &mut target,
+        )
+        .unwrap();
 
         let manifests = checkpoint::list(dir.path()).unwrap();
         let automatic = manifests
@@ -241,15 +307,19 @@ mod tests {
 
     #[test]
     fn arquivo_sem_conteudo_atual_nao_entra_no_automatico_mas_restaura_normalmente() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
         let dir = tempfile::tempdir().unwrap();
-        originals::ensure_tracked(dir.path(), "a.txt", Some(b"original")).unwrap();
+        let a = key(root, "a.txt");
+
+        originals::ensure_tracked(dir.path(), &a, Some(b"original")).unwrap();
         let checkpoint = checkpoint::create(
             dir.path(),
             "cp1",
             Author::User,
             100,
             false,
-            &[("a.txt".to_string(), b"v1".to_vec())],
+            &[(a.clone(), b"v1".to_vec())],
         )
         .unwrap()
         .manifest;
@@ -258,14 +328,82 @@ mod tests {
         // checkpoint automático nenhum (nada pra capturar), mas o
         // próprio arquivo ainda é restaurado.
         let mut target = FakeTarget(HashMap::new());
-        let report = restore(dir.path(), &checkpoint, Author::User, 200, &mut target).unwrap();
+        let report = restore(
+            dir.path(),
+            root,
+            &checkpoint,
+            Author::User,
+            200,
+            &mut target,
+        )
+        .unwrap();
 
-        assert_eq!(report.restored, vec!["a.txt".to_string()]);
+        assert_eq!(report.restored, vec![a]);
         assert!(
             checkpoint::list(dir.path())
                 .unwrap()
                 .iter()
                 .all(|m| !m.automatic)
+        );
+    }
+
+    #[test]
+    fn chave_legada_invalida_e_ignorada_nunca_restaurada_ou_jogada_na_lixeira() {
+        // Bug "chaves legadas": uma chave relativa (de antes da chave
+        // canônica) e uma absoluta fora da raiz do projeto não devem
+        // ser tocadas por `restore` — nem escritas, nem jogadas na
+        // lixeira, nem aparecer no relatório.
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let dir = tempfile::tempdir().unwrap();
+        let valid = key(root, "a.txt");
+        let relative = "legado.rs".to_string();
+        let outside = "/fora/da/raiz/sample.txt".to_string();
+
+        originals::ensure_tracked(dir.path(), &valid, Some(b"original")).unwrap();
+        originals::ensure_tracked(dir.path(), &relative, None).unwrap();
+        originals::ensure_tracked(dir.path(), &outside, Some(b"de outro projeto")).unwrap();
+        let checkpoint = checkpoint::create(
+            dir.path(),
+            "cp1",
+            Author::User,
+            100,
+            false,
+            &[(valid.clone(), b"v1".to_vec())],
+        )
+        .unwrap()
+        .manifest;
+
+        let mut target = FakeTarget(HashMap::from([
+            (valid.clone(), "v1 mudado".to_string()),
+            (relative.clone(), "não deveria ser tocado".to_string()),
+            (outside.clone(), "não deveria ser tocado".to_string()),
+        ]));
+
+        let report = restore(
+            dir.path(),
+            root,
+            &checkpoint,
+            Author::User,
+            200,
+            &mut target,
+        )
+        .unwrap();
+
+        assert_eq!(report.restored, vec![valid.clone()]);
+        assert!(report.trashed.is_empty());
+        assert!(report.skipped.is_empty());
+        assert!(report.failed.is_empty());
+        assert_eq!(target.0.get(&valid).unwrap(), "v1");
+        assert_eq!(
+            target.0.get(&relative).unwrap(),
+            "não deveria ser tocado",
+            "chave relativa: nunca tocada, nem jogada na lixeira"
+        );
+        assert_eq!(
+            target.0.get(&outside).unwrap(),
+            "não deveria ser tocado",
+            "chave fora da raiz: nunca tocada, nem jogada na lixeira"
         );
     }
 }
