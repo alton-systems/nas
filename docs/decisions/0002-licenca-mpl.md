@@ -2,7 +2,10 @@
 
 ## Status
 
-Aceita.
+**Substituída pela ADR 0012** (`docs/decisions/0012-licenca-gpl.md`):
+o projeto inteiro passou de MPL-2.0 para GPL-3.0-or-later. Esta ADR
+fica como registro histórico da decisão original, não como a licença
+em vigor.
 
 ## Contexto
 

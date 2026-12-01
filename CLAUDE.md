@@ -39,8 +39,13 @@ uma ADR própria decida o contrário.
   quando disponível e fallback quando não.
 - **Assíncrono:** `tokio`. **Logs:** `tracing`, só em arquivo, nunca na tela
   do TUI. **Testes:** `cargo test` + `insta` para snapshots de tela.
-- **Licença:** MPL-2.0 no projeto inteiro. Ver
-  `docs/decisions/0002-licenca-mpl.md`.
+- **Licença:** GPL-3.0-or-later no projeto inteiro. Dependências
+  permissivas (MIT, Apache-2.0, BSD, MPL-2.0) são compatíveis;
+  qualquer pacote que rode dentro do processo do nas precisa ser
+  GPL-compatível — `cargo deny check licenses` (CI) falha se entrar
+  uma dependência fora da lista permitida em `deny.toml`. Ver
+  `docs/decisions/0012-licenca-gpl.md` (substitui a 0002) e
+  `CONTRIBUTING.md` (DCO, sem CLA).
 - **A especificação das teclas é `docs/keys.md`**, no próprio nas — a
   ideia dos radicais e compostos (verbo + objeto, unidades, classes
   por modificador), as regras, a tabela completa e o que falta. O
