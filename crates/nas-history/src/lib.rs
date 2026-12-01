@@ -41,6 +41,7 @@ mod review;
 mod time;
 mod trash;
 
+pub use atomic::write_atomic;
 pub use author::Author;
 pub use checkpoint::{
     CheckpointFile, CheckpointManifest, CreatedCheckpoint, ExcludedFile, ExcludedReason,
@@ -50,7 +51,9 @@ pub use checkpoint::{
     read_object, text_hunks,
 };
 pub use evidence::Evidence;
-pub use hook_pending::{PendingEdit, purge_stale_pending, record_pending, take_pending};
+pub use hook_pending::{
+    PendingEdit, count_pending, purge_stale_pending, record_pending, take_pending,
+};
 pub use journal::{Journal, JournalEntry, file_history, journal_path, now_unix, read_entries};
 pub use last_save::{LastSave, get_last_save, record_last_save};
 pub use originals::{OriginalEntry, ensure_tracked, get as get_tracked, list as list_tracked};

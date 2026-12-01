@@ -1,0 +1,814 @@
+//! `nas hooks install|uninstall|status`: grava (ou remove) a
+//! configuração de `nas hook` nos hooks do Claude Code, em vez de
+//! exigir que alguém edite o JSON à mão —
+//! docs/decisions/0009-integracao-por-observacao.md §5,
+//! docs/observacao.md.
+//!
+//! Nunca escreve sem confirmação explícita (diff mostrado antes,
+//! `[s/N]`, ou `--yes`) e nunca toca um arquivo cujo JSON existente
+//! não dá pra entender — abortar sem gravar é sempre a escolha mais
+//! segura aqui, porque o arquivo pode ter outros hooks e permissões
+//! que não são do nas.
+
+use std::fs;
+use std::io::{self, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+/// Os três eventos que `docs/observacao.md` instala sempre juntos —
+/// nunca só um (ADR 0009 §5: sem o par completo, toda edição cai pra
+/// "desconhecida" silenciosamente).
+struct EventSpec {
+    /// O nome do evento na chave de `hooks` do Claude Code.
+    name: &'static str,
+    /// O subcomando de `nas hook <evento>` — também é o que
+    /// identifica uma entrada como sendo do nas (`is_nas_command`).
+    suffix: &'static str,
+    /// `None` pra `SessionStart` (sem matcher, docs/observacao.md).
+    matcher: Option<&'static str>,
+}
+
+const WATCHED_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit";
+
+const EVENTS: [EventSpec; 3] = [
+    EventSpec {
+        name: "SessionStart",
+        suffix: "session-start",
+        matcher: None,
+    },
+    EventSpec {
+        name: "PreToolUse",
+        suffix: "pre-tool-use",
+        matcher: Some(WATCHED_MATCHER),
+    },
+    EventSpec {
+        name: "PostToolUse",
+        suffix: "post-tool-use",
+        matcher: Some(WATCHED_MATCHER),
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// `.claude/settings.local.json` — pessoal, fora do Git. Padrão.
+    Personal,
+    /// `.claude/settings.json` — versionado, só por escolha explícita.
+    Shared,
+    /// `~/.claude/settings.json` — fora do projeto.
+    User,
+}
+
+impl Scope {
+    fn path(self, project_root: &Path) -> io::Result<PathBuf> {
+        match self {
+            Scope::Personal => Ok(project_root.join(".claude").join("settings.local.json")),
+            Scope::Shared => Ok(project_root.join(".claude").join("settings.json")),
+            Scope::User => {
+                let home = std::env::var_os("HOME").ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "variável de ambiente HOME não definida",
+                    )
+                })?;
+                Ok(PathBuf::from(home).join(".claude").join("settings.json"))
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Scope::Personal => "pessoal",
+            Scope::Shared => "compartilhado",
+            Scope::User => "usuário",
+        }
+    }
+}
+
+struct Options {
+    scope: Scope,
+    yes: bool,
+}
+
+/// `nas hooks <subcomando>` — ponto de entrada chamado por `main`.
+/// `args` são os argumentos depois de `hooks` (`std::env::args().skip(2)`).
+pub fn run(args: Vec<String>) -> io::Result<()> {
+    let mut iter = args.into_iter();
+    let Some(subcommand) = iter.next() else {
+        print_usage();
+        return Err(io::Error::other("subcomando ausente"));
+    };
+
+    match subcommand.as_str() {
+        "install" => install(&parse_options(iter)?),
+        "uninstall" => uninstall(&parse_options(iter)?),
+        "status" => status(),
+        other => {
+            eprintln!("nas hooks: subcomando desconhecido: {other}");
+            print_usage();
+            Err(io::Error::other("subcomando desconhecido"))
+        }
+    }
+}
+
+fn print_usage() {
+    eprintln!("uso: nas hooks <install|uninstall|status> [--shared|--user] [--yes]");
+}
+
+fn parse_options(args: impl Iterator<Item = String>) -> io::Result<Options> {
+    let mut scope = Scope::Personal;
+    let mut yes = false;
+    for arg in args {
+        match arg.as_str() {
+            "--shared" => scope = Scope::Shared,
+            "--user" => scope = Scope::User,
+            "--yes" => yes = true,
+            other => {
+                eprintln!("nas hooks: opção desconhecida: {other}");
+                print_usage();
+                return Err(io::Error::other("opção desconhecida"));
+            }
+        }
+    }
+    Ok(Options { scope, yes })
+}
+
+fn current_project() -> io::Result<nas_history::ProjectId> {
+    let cwd = std::env::current_dir()?;
+    nas_history::ProjectId::discover(&cwd)
+}
+
+/// O caminho absoluto do binário atual, canonicalizado — nunca só
+/// "nas" (não dependeria do `PATH` de quem rodar o hook depois,
+/// docs/observacao.md).
+fn exe_path() -> io::Result<String> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    Ok(exe.display().to_string())
+}
+
+fn install(options: &Options) -> io::Result<()> {
+    let project = current_project()?;
+    let path = options.scope.path(project.root())?;
+    let exe = exe_path()?;
+
+    install_at(&path, &exe, options.yes)?;
+
+    if options.scope == Scope::Personal {
+        warn_if_not_gitignored(project.root());
+    }
+    Ok(())
+}
+
+fn uninstall(options: &Options) -> io::Result<()> {
+    let project = current_project()?;
+    let path = options.scope.path(project.root())?;
+    uninstall_at(&path, options.yes)
+}
+
+fn status() -> io::Result<()> {
+    let project = current_project()?;
+    let exe = exe_path()?;
+
+    for scope in [Scope::Personal, Scope::Shared, Scope::User] {
+        let path = scope.path(project.root())?;
+        println!("{} ({}):", scope.label(), path.display());
+        report_status(&path, &exe);
+        println!();
+    }
+
+    let state_home = nas_history::state_home()?;
+    let history_dir = project.ensure_history_dir(&state_home)?;
+    let pending = nas_history::count_pending(&history_dir)?;
+    println!("hook_pending/: {pending} pendente(s)");
+    Ok(())
+}
+
+fn report_status(path: &Path, exe: &str) {
+    if !path.exists() {
+        println!("  não existe");
+        return;
+    }
+
+    let root = match read_settings(path) {
+        Ok(Some(Value::Object(map))) => map,
+        Ok(Some(_)) => {
+            println!("  estrutura inesperada (esperava um objeto no topo)");
+            return;
+        }
+        Ok(None) => {
+            println!("  não existe");
+            return;
+        }
+        Err(_) => {
+            println!("  JSON inválido");
+            return;
+        }
+    };
+
+    let commands = find_nas_commands(&root);
+    if commands.is_empty() {
+        println!("  sem hooks do nas");
+        return;
+    }
+
+    for spec in &EVENTS {
+        match commands.iter().find(|(name, _)| *name == spec.name) {
+            Some((_, command)) => {
+                let expected = format!("{exe} hook {}", spec.suffix);
+                let path_confere = command == &expected;
+                let binario = recorded_binary(command, spec.suffix);
+                let binario_existe = binario.map(Path::new).is_some_and(Path::exists);
+                println!(
+                    "  {}: caminho do binário {} ao atual, binário {}",
+                    spec.name,
+                    if path_confere { "confere" } else { "diferente" },
+                    if binario_existe {
+                        "existe"
+                    } else {
+                        "não encontrado"
+                    },
+                );
+            }
+            None => println!("  {}: faltando", spec.name),
+        }
+    }
+}
+
+/// A parte de `command` antes de `" hook <suffix>"` — o caminho do
+/// binário que foi gravado, pra `status` conferir se ele ainda existe.
+fn recorded_binary<'a>(command: &'a str, suffix: &str) -> Option<&'a str> {
+    command.strip_suffix(&format!(" hook {suffix}"))
+}
+
+/// true se `command` é uma chamada `<algum caminho> hook <suffix>` —
+/// identifica uma entrada como sendo do nas pelo próprio comando
+/// gravado (docs/observacao.md), não por quem a criou.
+fn is_nas_command(command: &str, suffix: &str) -> bool {
+    recorded_binary(command, suffix).is_some()
+}
+
+fn hook_command_matches(hook: &Value, suffix: &str) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| is_nas_command(c, suffix))
+}
+
+fn find_nas_commands(root: &Map<String, Value>) -> Vec<(&'static str, String)> {
+    let mut found = Vec::new();
+    let Some(hooks_obj) = root.get("hooks").and_then(Value::as_object) else {
+        return found;
+    };
+    for spec in &EVENTS {
+        let Some(array) = hooks_obj.get(spec.name).and_then(Value::as_array) else {
+            continue;
+        };
+        for group in array {
+            let Some(hook_list) = group.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for hook in hook_list {
+                if let Some(command) = hook.get("command").and_then(Value::as_str)
+                    && is_nas_command(command, spec.suffix)
+                {
+                    found.push((spec.name, command.to_string()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Lê e valida `path` como JSON — `Ok(None)` se o arquivo não existe
+/// ainda (não é erro: é o estado normal antes da primeira
+/// instalação). JSON inválido imprime o motivo e devolve erro — quem
+/// chama nunca toca o arquivo nesse caso.
+fn read_settings(path: &Path) -> io::Result<Option<Value>> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match serde_json::from_str(&content) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) => {
+            eprintln!(
+                "{}: JSON inválido, arquivo não tocado — {err}",
+                path.display()
+            );
+            Err(io::Error::other("JSON inválido"))
+        }
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    let mut text = serde_json::to_string_pretty(value).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+/// Acrescenta (ou atualiza) os três eventos em `root`, criando
+/// `hooks`/`hooks.<evento>` se preciso — nunca remove nada que já
+/// esteja lá. Devolve se algo mudou (pra `install_at` decidir se há
+/// o que gravar) ou um erro descrevendo a parte do JSON que não tinha
+/// a forma esperada (array/objeto) — sem tocar nada nesse caso.
+fn apply_install(root: &mut Map<String, Value>, exe: &str) -> Result<bool, String> {
+    let hooks_value = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_value
+        .as_object_mut()
+        .ok_or_else(|| "\"hooks\" não é um objeto".to_string())?;
+
+    let mut changed = false;
+    for spec in &EVENTS {
+        let command = format!("{exe} hook {}", spec.suffix);
+        let array = hooks_obj
+            .entry(spec.name)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| format!("\"hooks.{}\" não é uma lista", spec.name))?;
+
+        let mut found = false;
+        for group in array.iter_mut() {
+            let group_obj = group
+                .as_object_mut()
+                .ok_or_else(|| format!("uma entrada de \"hooks.{}\" não é um objeto", spec.name))?;
+            let Some(hook_list) = group_obj.get_mut("hooks") else {
+                continue;
+            };
+            let hook_list = hook_list.as_array_mut().ok_or_else(|| {
+                format!(
+                    "\"hooks\" dentro de \"hooks.{}\" não é uma lista",
+                    spec.name
+                )
+            })?;
+            for hook in hook_list.iter_mut() {
+                if !hook_command_matches(hook, spec.suffix) {
+                    continue;
+                }
+                found = true;
+                if hook.get("command").and_then(Value::as_str) != Some(command.as_str())
+                    && let Some(hook_obj) = hook.as_object_mut()
+                {
+                    hook_obj.insert("command".to_string(), Value::String(command.clone()));
+                    changed = true;
+                }
+            }
+        }
+
+        if !found {
+            let mut group = Map::new();
+            if let Some(matcher) = spec.matcher {
+                group.insert("matcher".to_string(), Value::String(matcher.to_string()));
+            }
+            group.insert(
+                "hooks".to_string(),
+                Value::Array(vec![hook_entry(&command)]),
+            );
+            array.push(Value::Object(group));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn hook_entry(command: &str) -> Value {
+    let mut entry = Map::new();
+    entry.insert("type".to_string(), Value::String("command".to_string()));
+    entry.insert("command".to_string(), Value::String(command.to_string()));
+    Value::Object(entry)
+}
+
+/// Remove só as entradas do nas de `root` — identificadas pelo mesmo
+/// comando que `apply_install` grava, nunca por serem "as únicas",
+/// então um `matcher` compartilhado com outra ferramenta nunca é
+/// tocado. Um grupo que ficou com `hooks: []` por causa desta remoção
+/// (nunca um que já estivesse vazio antes) é removido por inteiro; o
+/// mesmo pra `hooks.<evento>` que ficou `[]`, e pra `hooks` que ficou
+/// `{}`.
+fn apply_uninstall(root: &mut Map<String, Value>) -> Result<bool, String> {
+    let Some(hooks_value) = root.get_mut("hooks") else {
+        return Ok(false);
+    };
+    let hooks_obj = hooks_value
+        .as_object_mut()
+        .ok_or_else(|| "\"hooks\" não é um objeto".to_string())?;
+
+    let mut changed = false;
+    for spec in &EVENTS {
+        let Some(entries) = hooks_obj.get_mut(spec.name) else {
+            continue;
+        };
+        let array = entries
+            .as_array_mut()
+            .ok_or_else(|| format!("\"hooks.{}\" não é uma lista", spec.name))?;
+
+        let mut now_empty_groups = Vec::new();
+        for (idx, group) in array.iter_mut().enumerate() {
+            let group_obj = group
+                .as_object_mut()
+                .ok_or_else(|| format!("uma entrada de \"hooks.{}\" não é um objeto", spec.name))?;
+            let Some(hook_list_value) = group_obj.get_mut("hooks") else {
+                continue;
+            };
+            let hook_list = hook_list_value.as_array_mut().ok_or_else(|| {
+                format!(
+                    "\"hooks\" dentro de \"hooks.{}\" não é uma lista",
+                    spec.name
+                )
+            })?;
+            let before_len = hook_list.len();
+            hook_list.retain(|hook| !hook_command_matches(hook, spec.suffix));
+            if hook_list.len() != before_len {
+                changed = true;
+                if hook_list.is_empty() {
+                    now_empty_groups.push(idx);
+                }
+            }
+        }
+        for idx in now_empty_groups.into_iter().rev() {
+            array.remove(idx);
+        }
+    }
+
+    for spec in &EVENTS {
+        if hooks_obj
+            .get(spec.name)
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            hooks_obj.remove(spec.name);
+        }
+    }
+    if hooks_obj.is_empty() {
+        root.remove("hooks");
+    }
+
+    Ok(changed)
+}
+
+fn install_at(path: &Path, exe: &str, yes: bool) -> io::Result<()> {
+    let before = read_settings(path)?;
+    let before_text = before.as_ref().map(pretty).unwrap_or_default();
+
+    let mut root = match before {
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            eprintln!(
+                "{}: esperava um objeto JSON no topo, arquivo não tocado",
+                path.display()
+            );
+            return Err(io::Error::other("estrutura inesperada"));
+        }
+        None => Map::new(),
+    };
+
+    let changed = apply_install(&mut root, exe).map_err(|msg| {
+        eprintln!("{}: {msg}, arquivo não tocado", path.display());
+        io::Error::other("estrutura inesperada")
+    })?;
+
+    if !changed {
+        println!("já instalado em {} — sem mudanças.", path.display());
+        return Ok(());
+    }
+
+    confirm_and_write(path, &before_text, &Value::Object(root), yes)
+}
+
+fn uninstall_at(path: &Path, yes: bool) -> io::Result<()> {
+    let Some(before_value) = read_settings(path)? else {
+        println!("{} não existe — nada a remover.", path.display());
+        return Ok(());
+    };
+
+    let mut root = match before_value {
+        Value::Object(map) => map,
+        _ => {
+            eprintln!(
+                "{}: esperava um objeto JSON no topo, arquivo não tocado",
+                path.display()
+            );
+            return Err(io::Error::other("estrutura inesperada"));
+        }
+    };
+    let before_text = pretty(&Value::Object(root.clone()));
+
+    let changed = apply_uninstall(&mut root).map_err(|msg| {
+        eprintln!("{}: {msg}, arquivo não tocado", path.display());
+        io::Error::other("estrutura inesperada")
+    })?;
+
+    if !changed {
+        println!("sem hooks do nas em {} — nada a remover.", path.display());
+        return Ok(());
+    }
+
+    confirm_and_write(path, &before_text, &Value::Object(root), yes)
+}
+
+/// Mostra o diff entre `before_text` e `after`, pede confirmação (a
+/// menos que `yes`), e só então grava — nunca na ordem contrária.
+/// Sem terminal interativo e sem `yes`: explica e devolve erro, sem
+/// gravar nada (docs/observacao.md).
+fn confirm_and_write(path: &Path, before_text: &str, after: &Value, yes: bool) -> io::Result<()> {
+    let after_text = pretty(after);
+    print_diff(path, before_text, &after_text);
+
+    if !yes && !confirmed_interactively(path)? {
+        return Err(io::Error::other("instalação cancelada"));
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    nas_history::write_atomic(path, after_text.as_bytes())?;
+    println!("gravado em {}.", path.display());
+    Ok(())
+}
+
+fn print_diff(path: &Path, before_text: &str, after_text: &str) {
+    let label = path.display().to_string();
+    let diff = similar::TextDiff::from_lines(before_text, after_text)
+        .unified_diff()
+        .header(&format!("{label} (atual)"), &format!("{label} (proposto)"))
+        .to_string();
+    print!("{diff}");
+    let _ = io::stdout().flush();
+}
+
+fn confirmed_interactively(path: &Path) -> io::Result<bool> {
+    if !io::stdin().is_terminal() {
+        eprintln!(
+            "sem terminal interativo e sem --yes: nada gravado em {}.",
+            path.display()
+        );
+        return Ok(false);
+    }
+    print!("gravar em {}? [s/N] ", path.display());
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim().to_lowercase();
+    if answer != "s" && answer != "sim" && answer != "y" && answer != "yes" {
+        println!("cancelado — nada gravado.");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Avisa (sem editar o arquivo) se `.gitignore` não parece cobrir
+/// `.claude/settings.local.json` — docs/observacao.md, passo 8. Uma
+/// aproximação de `.gitignore` (prefixo de diretório e um `*` por
+/// componente), suficiente pra um aviso, não um motor completo.
+fn warn_if_not_gitignored(project_root: &Path) {
+    const REL_PATH: &str = ".claude/settings.local.json";
+    if !gitignore_covers(project_root, REL_PATH) {
+        eprintln!(
+            "aviso: {REL_PATH} não parece estar no .gitignore deste projeto — considere adicioná-lo, pra não acabar versionando um caminho de binário específico desta máquina."
+        );
+    }
+}
+
+fn gitignore_covers(project_root: &Path, rel_path: &str) -> bool {
+    let content = match fs::read_to_string(project_root.join(".gitignore")) {
+        Ok(content) => content,
+        Err(_) => return false,
+    };
+    let components: Vec<&str> = rel_path.split('/').collect();
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .any(|pattern| pattern_covers(pattern, &components))
+}
+
+fn pattern_covers(pattern: &str, path_components: &[&str]) -> bool {
+    let dir_only = pattern.ends_with('/');
+    let anchored = pattern.starts_with('/');
+    let pattern = pattern.trim_start_matches('/').trim_end_matches('/');
+
+    if pattern.contains('/') {
+        let pat_components: Vec<&str> = pattern.split('/').collect();
+        if pat_components.len() > path_components.len() {
+            return false;
+        }
+        let prefix_matches = pat_components
+            .iter()
+            .zip(path_components)
+            .all(|(p, c)| glob_component(p, c));
+        if !prefix_matches {
+            return false;
+        }
+        dir_only || pat_components.len() == path_components.len()
+    } else if anchored {
+        path_components
+            .first()
+            .is_some_and(|c| glob_component(pattern, c))
+    } else {
+        // Sem "/": gitignore casa o nome em qualquer nível — e, sendo
+        // um diretório, cobre tudo por baixo dele (por isso qualquer
+        // posição conta, não só a última).
+        path_components.iter().any(|c| glob_component(pattern, c))
+    }
+}
+
+fn glob_component(pattern: &str, text: &str) -> bool {
+    fn matches(pattern: &[u8], text: &[u8]) -> bool {
+        match pattern.first() {
+            None => text.is_empty(),
+            Some(b'*') => (0..=text.len()).any(|i| matches(&pattern[1..], &text[i..])),
+            Some(&c) => !text.is_empty() && text[0] == c && matches(&pattern[1..], &text[1..]),
+        }
+    }
+    matches(pattern.as_bytes(), text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn install_em_arquivo_inexistente_cria_os_tres_eventos() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude").join("settings.local.json");
+
+        install_at(&path, "/opt/nas/bin/nas", true).unwrap();
+
+        let value = read_json(&path);
+        let commands = find_nas_commands(value.as_object().unwrap());
+        assert_eq!(commands.len(), 3);
+        assert!(
+            commands.iter().any(|(name, cmd)| *name == "SessionStart"
+                && cmd == "/opt/nas/bin/nas hook session-start")
+        );
+        let pre = value["hooks"]["PreToolUse"][0].as_object().unwrap();
+        assert_eq!(pre["matcher"], WATCHED_MATCHER);
+    }
+
+    #[test]
+    fn install_preserva_hooks_e_permissoes_de_outras_ferramentas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "permissions": {"allow": ["Bash(ls)"]},
+                "hooks": {
+                    "Stop": [
+                        {"hooks": [{"type": "command", "command": "outro-programa"}]}
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        install_at(&path, "/opt/nas/bin/nas", true).unwrap();
+
+        let value = read_json(&path);
+        assert_eq!(value["permissions"]["allow"][0], "Bash(ls)");
+        assert_eq!(
+            value["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "outro-programa"
+        );
+        assert_eq!(find_nas_commands(value.as_object().unwrap()).len(), 3);
+    }
+
+    #[test]
+    fn install_e_idempotente() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+
+        install_at(&path, "/opt/nas/bin/nas", true).unwrap();
+        let first = fs::read_to_string(&path).unwrap();
+        install_at(&path, "/opt/nas/bin/nas", true).unwrap();
+        let second = fs::read_to_string(&path).unwrap();
+
+        assert_eq!(
+            first, second,
+            "rodar install duas vezes não deveria mudar nada"
+        );
+    }
+
+    #[test]
+    fn install_atualiza_caminho_antigo_do_binario() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+
+        install_at(&path, "/caminho/velho/nas", true).unwrap();
+        install_at(&path, "/caminho/novo/nas", true).unwrap();
+
+        let value = read_json(&path);
+        let commands = find_nas_commands(value.as_object().unwrap());
+        assert_eq!(commands.len(), 3, "não deveria duplicar entradas");
+        assert!(
+            commands
+                .iter()
+                .all(|(_, cmd)| cmd.starts_with("/caminho/novo/nas "))
+        );
+    }
+
+    #[test]
+    fn uninstall_remove_so_as_entradas_do_nas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        install_at(&path, "/opt/nas/bin/nas", true).unwrap();
+
+        // Entrada de outra ferramenta no mesmo matcher que o nas usa.
+        let mut value = read_json(&path);
+        value["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": "meu-linter"}]
+            }));
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        uninstall_at(&path, true).unwrap();
+
+        let after = read_json(&path);
+        assert!(find_nas_commands(after.as_object().unwrap()).is_empty());
+        assert!(
+            after.get("hooks").unwrap().get("SessionStart").is_none(),
+            "SessionStart só tinha o nas — devia ter sido removido por inteiro"
+        );
+        assert_eq!(after["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        assert_eq!(
+            after["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "meu-linter"
+        );
+    }
+
+    #[test]
+    fn uninstall_sem_arquivo_nao_e_erro() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        uninstall_at(&path, true).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn json_invalido_fica_intacto() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        fs::write(&path, "{ isto não é json").unwrap();
+
+        let err = install_at(&path, "/opt/nas/bin/nas", true);
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ isto não é json");
+    }
+
+    #[test]
+    fn sem_yes_e_sem_tty_nao_grava_e_sai_com_erro() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+
+        let err = install_at(&path, "/opt/nas/bin/nas", false);
+        assert!(err.is_err(), "sem TTY e sem --yes deveria recusar gravar");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn gitignore_cobre_caminho_exato() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".gitignore"),
+            ".claude/settings.local.json\n",
+        )
+        .unwrap();
+        assert!(gitignore_covers(dir.path(), ".claude/settings.local.json"));
+    }
+
+    #[test]
+    fn gitignore_cobre_diretorio_inteiro() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), ".claude/\n").unwrap();
+        assert!(gitignore_covers(dir.path(), ".claude/settings.local.json"));
+    }
+
+    #[test]
+    fn gitignore_cobre_por_glob() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "*.local.json\n").unwrap();
+        assert!(gitignore_covers(dir.path(), ".claude/settings.local.json"));
+    }
+
+    #[test]
+    fn gitignore_sem_cobertura() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        assert!(!gitignore_covers(dir.path(), ".claude/settings.local.json"));
+    }
+
+    #[test]
+    fn gitignore_sem_arquivo_nao_cobre() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!gitignore_covers(dir.path(), ".claude/settings.local.json"));
+    }
+}

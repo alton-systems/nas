@@ -17,7 +17,7 @@ use std::path::Path;
 /// PID — já é chamado com `HistoryLock` adquirida (um escritor por
 /// vez, por projeto), então o PID já basta pra nunca colidir com
 /// outra chamada concorrente de verdade.
-pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

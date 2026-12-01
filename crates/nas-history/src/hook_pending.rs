@@ -126,6 +126,24 @@ pub fn purge_stale_pending(history_dir: &Path, now: u64, max_age_secs: u64) -> i
     Ok(removed)
 }
 
+/// Quantos registros pendentes existem agora em `hook_pending/` —
+/// usado por `nas hooks status` (docs/decisions/0009 §5) pra mostrar
+/// se há algum par `pre-tool-use`/`post-tool-use` em aberto (uma
+/// edição ainda em voo, ou um pendente órfão que o próximo
+/// `SessionStart` ainda não limpou). Sem a pasta ainda criada (nenhum
+/// `pre-tool-use` rodou nunca pra este projeto): `0`, não é erro.
+pub fn count_pending(history_dir: &Path) -> io::Result<usize> {
+    let dir = pending_dir(history_dir);
+    match fs::read_dir(&dir) {
+        Ok(entries) => Ok(entries
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("toml"))
+            .count()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +228,22 @@ mod tests {
             purge_stale_pending(dir.path(), crate::journal::now_unix(), 86400).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn count_pending_sem_pasta_e_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(count_pending(dir.path()).unwrap(), 0);
+    }
+
+    #[test]
+    fn count_pending_conta_so_os_que_ainda_nao_foram_consumidos() {
+        let dir = tempfile::tempdir().unwrap();
+        record_pending(dir.path(), "tool-1", "a.txt", b"v1").unwrap();
+        record_pending(dir.path(), "tool-2", "b.txt", b"v2").unwrap();
+        assert_eq!(count_pending(dir.path()).unwrap(), 2);
+
+        take_pending(dir.path(), "tool-1").unwrap();
+        assert_eq!(count_pending(dir.path()).unwrap(), 1);
     }
 }

@@ -2,6 +2,7 @@
 
 mod app;
 mod hook;
+mod hooks_install;
 mod logging;
 mod palette;
 mod ui;
@@ -51,6 +52,15 @@ async fn main() -> io::Result<()> {
     // baixo, que propagaria um erro de verdade.
     if std::env::args().nth(1).as_deref() == Some("hook") {
         return run_hook();
+    }
+
+    // `nas hooks install|uninstall|status`: grava/remove a configuração
+    // de `nas hook` acima nos hooks do Claude Code, em vez de exigir
+    // edição manual do JSON (docs/observacao.md). Também sai antes de
+    // qualquer terminal — é um comando de linha de comando normal
+    // (stdout/stderr, código de saída), não um hook.
+    if std::env::args().nth(1).as_deref() == Some("hooks") {
+        return run_hooks_command();
     }
 
     // Verificado antes de qualquer outra coisa — `--check-config`
@@ -165,6 +175,15 @@ fn run_hook() -> io::Result<()> {
     let _ = logging::init();
     let event = std::env::args().nth(2).unwrap_or_default();
     hook::run(&event)
+}
+
+/// `nas hooks <subcomando>`: ao contrário de `nas hook` (acima), fala
+/// com quem está rodando o comando (stdout/stderr, pede confirmação,
+/// código de saída) — não é um hook do Claude Code.
+fn run_hooks_command() -> io::Result<()> {
+    let _ = logging::init();
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    hooks_install::run(args)
 }
 
 /// `nas --check-config`: valida as duas camadas de dados
