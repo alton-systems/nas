@@ -18,6 +18,9 @@ pub struct Config {
     pub tab_width: usize,
     pub indent_with_spaces: bool,
     pub line_numbers: bool,
+    /// Destaque de sintaxe (docs/decisions/0010-destaque-de-sintaxe.md)
+    /// — `nas_syntax::Highlighter::new` recebe isto como `enabled`.
+    pub syntax: bool,
 }
 
 impl Default for Config {
@@ -48,12 +51,14 @@ impl Config {
         let tab_width = get("tab_width").as_int().unwrap_or(4) as usize;
         let indent_with_spaces = get("indent_with_spaces").as_bool().unwrap_or(false);
         let line_numbers = get("line_numbers").as_bool().unwrap_or(true);
+        let syntax = get("syntax").as_bool().unwrap_or(true);
 
         Config {
             keyboard_layout,
             tab_width,
             indent_with_spaces,
             line_numbers,
+            syntax,
         }
     }
 }
