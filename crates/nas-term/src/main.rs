@@ -1,6 +1,7 @@
 //! Binário do nas: interface ratatui/crossterm e loop de eventos.
 
 mod app;
+mod hook;
 mod logging;
 mod palette;
 mod ui;
@@ -43,6 +44,15 @@ const EXTERNAL_CHANGE_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    // `nas hook <evento>`: verificado antes de qualquer outra coisa —
+    // docs/decisions/0009-integracao-por-observacao.md §5. Nunca abre
+    // terminal, nunca escreve no stdout, e sempre sai com código 0
+    // (ver `hook::run`) — por isso não usa o `?` normal daqui pra
+    // baixo, que propagaria um erro de verdade.
+    if std::env::args().nth(1).as_deref() == Some("hook") {
+        return run_hook();
+    }
+
     // Verificado antes de qualquer outra coisa — `--check-config`
     // nunca abre terminal nenhum (docs/decisions/0007 §3, Parte 2).
     if std::env::args().any(|arg| arg == "--check-config") {
@@ -143,6 +153,18 @@ async fn main() -> io::Result<()> {
         tracing::error!(error = %err, "nas terminou com erro");
     }
     result
+}
+
+/// `nas hook <evento>`: lê o evento (`session-start`, `pre-tool-use`,
+/// `post-tool-use`) do segundo argumento e o JSON do stdin — nunca
+/// abre terminal, nunca instala o panic hook que restaura o terminal
+/// (mesmo motivo de `run_mcp`). Logging só em arquivo, como sempre;
+/// se nem isso der (pasta sem permissão, etc.), segue sem logar —
+/// "falhar aberto" vale até para o próprio log.
+fn run_hook() -> io::Result<()> {
+    let _ = logging::init();
+    let event = std::env::args().nth(2).unwrap_or_default();
+    hook::run(&event)
 }
 
 /// `nas --check-config`: valida as duas camadas de dados

@@ -1,11 +1,12 @@
 ---
 source: crates/nas-term/src/ui.rs
+assertion_line: 865
 expression: rendered
 ---
 1 Revisão — 1 arquivo(s), 1 trecho(s), 0 já revisado(s)                         
 2                                                                               
 3 === /projeto/a.txt ===                                                 
-4 /projeto/a.txt:2  misto (IA (claude-code, sessão sessao-1) + você)     
+4 /projeto/a.txt:2  misto (IA (claude-code, sessão sessao-1) [confirmada]
 5 -linha2                                                                       
 6 +LINHA2X                                                                      
                                                                                 

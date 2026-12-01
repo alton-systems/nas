@@ -1,0 +1,488 @@
+//! `nas hook`: observação de agentes via os hooks do Claude Code —
+//! docs/decisions/0009-integracao-por-observacao.md §5. Lê o JSON de
+//! um evento do stdin e grava no histórico do projeto (autoria,
+//! checkpoint de sessão) — nunca abre terminal, nunca escreve no
+//! arquivo do projeto, e **sempre termina com código 0**: o nas nunca
+//! pode ser o motivo de o agente não conseguir editar um arquivo
+//! (ADR 0009 §5, "falhar aberto e rápido").
+
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use nas_history::{Author, ProjectId};
+use serde::Deserialize;
+
+/// O nome do agente que os três subcomandos gravam como `Author::Ai`
+/// — só o Claude Code tem adaptador nesta etapa (ADR 0009 §5, "Outros
+/// agentes" fica para outra investigação).
+const AGENT: &str = "claude-code";
+
+/// As quatro ferramentas de arquivo que o par pre/post-tool-use
+/// observa — as mesmas da ADR 0009 §5; qualquer outra `tool_name`
+/// (mesmo que o `matcher` configurado esteja mais largo que o
+/// recomendado) é ignorada.
+const WATCHED_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// Quanto esperar a trava do histórico antes de desistir — "curto"
+/// (ADR 0009 §5): bem menor que o tempo que o Claude Code dá a um
+/// hook antes de desistir dele (tipicamente a casa dos segundos), mas
+/// generoso o bastante pra tolerar uma contenção normal entre dois
+/// processos do nas (`nas-term`, `nas --mcp`, ou outra chamada de
+/// `nas hook`) no mesmo projeto.
+const LOCK_BUDGET: Duration = Duration::from_millis(500);
+
+/// `nas hook <evento>`: ponto de entrada chamado por `main`. Lê o
+/// stdin, despacha pro subcomando certo dentro do orçamento de tempo
+/// acima e **nunca devolve erro** — qualquer falha (JSON inválido,
+/// projeto não identificado, trava ocupada, E/S) só vai pro log de
+/// arquivo; nada no stdout, código de saída sempre 0.
+pub fn run(event: &str) -> io::Result<()> {
+    let start = Instant::now();
+    let input = match read_stdin() {
+        Ok(input) => input,
+        Err(err) => {
+            tracing::warn!(error = %err, event, "nas hook: falha lendo stdin");
+            return Ok(());
+        }
+    };
+
+    let event_owned = event.to_string();
+    let outcome = with_time_budget(LOCK_BUDGET, move || dispatch(&event_owned, &input));
+
+    match outcome {
+        Some(Ok(())) => {}
+        Some(Err(err)) => tracing::warn!(error = %err, event, "nas hook: não concluído"),
+        None => tracing::warn!(
+            event,
+            budget_ms = LOCK_BUDGET.as_millis(),
+            "nas hook: estourou o orçamento de tempo (trava ocupada?) — mudança cai pra desconhecida"
+        ),
+    }
+    tracing::debug!(
+        event,
+        elapsed_ms = start.elapsed().as_millis(),
+        "nas hook: concluído"
+    );
+    Ok(())
+}
+
+fn read_stdin() -> io::Result<String> {
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input)?;
+    Ok(input)
+}
+
+/// Roda `work` numa thread separada, com um limite de tempo total.
+/// Nenhuma trava do histórico (`nas_history`, por dentro de
+/// `Journal::flush`/`create_checkpoint`/`record_last_save`/
+/// `record_pending`/`take_pending`) tem uma variante com timeout —
+/// a forma mais simples de limitar o tempo total de uma chamada que
+/// pode usar várias delas em sequência é isolar a chamada inteira
+/// numa thread e **desistir de esperar por ela** (não de cancelá-la)
+/// depois do orçamento. Isto é seguro mesmo assim: `nas hook` é um
+/// processo de vida curta — se ele terminar antes dessa thread
+/// conseguir a trava, o sistema operacional a encerra junto, antes de
+/// qualquer escrita acontecer.
+fn with_time_budget<T: Send + 'static>(
+    budget: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.recv_timeout(budget).ok()
+}
+
+fn dispatch(event: &str, input: &str) -> Result<(), String> {
+    match event {
+        "session-start" => session_start(input),
+        "pre-tool-use" => pre_tool_use(input),
+        "post-tool-use" => post_tool_use(input),
+        other => Err(format!("evento desconhecido: {other}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionStartPayload {
+    session_id: String,
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+struct ToolUsePayload {
+    session_id: String,
+    cwd: String,
+    tool_name: String,
+    tool_use_id: String,
+    #[serde(default)]
+    tool_input: ToolInput,
+}
+
+#[derive(Deserialize, Default)]
+struct ToolInput {
+    file_path: Option<String>,
+}
+
+/// `SessionStart`: cria o checkpoint "antes da sessão de claude-code"
+/// na hora (não há um "primeiro comando" pra interceptar, diferente
+/// do `nas-mcp` — ADR 0009 §5), idempotente por `session_id` — a
+/// mesma regra de `nas-commands::registry::session_checkpoint_exists`
+/// (ADR 0006 §6): um checkpoint automático já existe pra esta sessão?
+/// então não faz nada.
+fn session_start(input: &str) -> Result<(), String> {
+    let payload: SessionStartPayload = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let project = ProjectId::discover(Path::new(&payload.cwd)).map_err(|e| e.to_string())?;
+    let state_home = nas_history::state_home().map_err(|e| e.to_string())?;
+    let history_dir = project
+        .ensure_history_dir(&state_home)
+        .map_err(|e| e.to_string())?;
+
+    let author = Author::Ai {
+        agent: AGENT.to_string(),
+        session: payload.session_id,
+    };
+
+    let already_exists = nas_history::list_checkpoints(&history_dir)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|c| c.automatic && c.author == author);
+    if already_exists {
+        return Ok(());
+    }
+
+    let files = tracked_files_from_disk(&history_dir, project.root());
+    let name = format!(
+        "antes da sessão de {AGENT} ({})",
+        nas_history::format_timestamp(nas_history::now_unix())
+    );
+    nas_history::create_checkpoint(
+        &history_dir,
+        &name,
+        author,
+        nas_history::now_unix(),
+        true,
+        &files,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// O conteúdo atual (em disco) de todo arquivo já rastreado — o lado
+/// "antes" do checkpoint de sessão (ADR 0006 §6). `nas hook` é um
+/// processo de vida curta sem buffers abertos pra consultar primeiro
+/// (diferente de `nas-commands::registry::prepare_session_checkpoint`),
+/// então lê sempre do disco. Um arquivo que não dá pra ler (apagado,
+/// sem permissão, caminho que não existe mais) simplesmente não
+/// entra — `create_checkpoint` já tolera uma lista menor que todo
+/// arquivo rastreado.
+fn tracked_files_from_disk(history_dir: &Path, project_root: &Path) -> Vec<(String, Vec<u8>)> {
+    nas_history::list_tracked(history_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+            let content = read_tracked_content(project_root, &entry.path)?;
+            Some((entry.path, content))
+        })
+        .collect()
+}
+
+/// Lê `path` como guardado em `originals`/`journal` — pode ser
+/// absoluto (convenção do `nas --mcp`, que sempre canonicaliza) ou
+/// relativo à raiz do projeto (convenção do `nas-term`, que ecoa o
+/// argumento de linha de comando) — tenta os dois, nessa ordem.
+fn read_tracked_content(project_root: &Path, path: &str) -> Option<Vec<u8>> {
+    let direct = Path::new(path);
+    if let Ok(content) = std::fs::read(direct) {
+        return Some(content);
+    }
+    if direct.is_absolute() {
+        return None;
+    }
+    std::fs::read(project_root.join(direct)).ok()
+}
+
+/// `PreToolUse`, em `Edit|Write|MultiEdit|NotebookEdit`: guarda o
+/// conteúdo atual do arquivo, ligado ao `tool_use_id` desta chamada —
+/// a chave de casamento com o `post-tool-use` correspondente (ADR
+/// 0009 §5). Antes disso, se o conteúdo atual já divergir do último
+/// estado que o nas conhecia daquele arquivo, registra essa
+/// diferença como `Author::External` — nunca atribuída ao agente,
+/// por definição: é o que já estava lá antes dele agir.
+fn pre_tool_use(input: &str) -> Result<(), String> {
+    let payload: ToolUsePayload = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    if !WATCHED_TOOLS.contains(&payload.tool_name.as_str()) {
+        return Ok(());
+    }
+    let Some(file_path) = &payload.tool_input.file_path else {
+        return Ok(());
+    };
+
+    let project = ProjectId::discover(Path::new(&payload.cwd)).map_err(|e| e.to_string())?;
+    let state_home = nas_history::state_home().map_err(|e| e.to_string())?;
+    let history_dir = project
+        .ensure_history_dir(&state_home)
+        .map_err(|e| e.to_string())?;
+
+    let Some(canonical) = resolve_in_project(project.root(), Path::new(&payload.cwd), file_path)
+    else {
+        return Ok(()); // fora da raiz do projeto, ou caminho inválido — ignorado.
+    };
+    let file = canonical.display().to_string();
+
+    let (current, existed) = match std::fs::read(&canonical) {
+        Ok(bytes) => (bytes, true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(err) => return Err(err.to_string()),
+    };
+    let Ok(current_text) = std::str::from_utf8(&current) else {
+        return Ok(()); // binário — fora do que o journal (baseado em String) representa.
+    };
+
+    record_external_drift(&history_dir, &file, current_text)?;
+
+    // Marca `file` como rastreado, com o conteúdo de antes desta
+    // chamada (`None` se ainda não existia) — mesma regra que
+    // `nas-commands::context::Workspace::record_change` já segue (ADR
+    // 0005 §4): sem isto, um arquivo tocado só pelo hook nunca entra
+    // em `originals::list`, e um checkpoint de sessão criado antes
+    // dele existir não saberia desfazê-lo (jogar na lixeira) ao
+    // restaurar.
+    let disk_content_for_tracking: Option<&[u8]> = existed.then_some(current.as_slice());
+    nas_history::ensure_tracked(&history_dir, &file, disk_content_for_tracking)
+        .map_err(|e| e.to_string())?;
+
+    nas_history::record_pending(&history_dir, &payload.tool_use_id, &file, &current)
+        .map_err(|e| e.to_string())
+}
+
+/// Se `current_text` já difere do último estado conhecido de `file`
+/// (o checkpoint de sessão, na primeira vez; o `post-tool-use`
+/// anterior, depois), registra essa diferença no journal, antes de
+/// qualquer coisa — como `Author::External`, desconhecida (ADR 0009
+/// §5, caso geral). Sem conteúdo anterior guardado (só o hash),
+/// o lado "antes" do diff é tratado como vazio — mesma convenção que
+/// `nas_editor::Document::check_external_change` já usa quando não
+/// tem um `disk_snapshot` prévio: uma aproximação conservadora para
+/// um caso já degradado (o nas só tem o hash do estado anterior, não
+/// o texto), mas que nunca atribui a mudança ao agente nem inventa um
+/// conteúdo que não se sabe se existiu.
+fn record_external_drift(history_dir: &Path, file: &str, current_text: &str) -> Result<(), String> {
+    let Some(last) = nas_history::get_last_save(history_dir, file).map_err(|e| e.to_string())?
+    else {
+        return Ok(()); // nunca conhecido — nada a comparar.
+    };
+    if last.hash == nas_history::hash_content(current_text.as_bytes()) {
+        return Ok(()); // sem divergência — é o que já se esperava.
+    }
+
+    let mut journal = nas_history::Journal::open(history_dir).map_err(|e| e.to_string())?;
+    journal
+        .record(
+            nas_history::now_unix(),
+            Author::External,
+            "external-change",
+            file.to_string(),
+            0,
+            0,
+            "",
+            current_text.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+    journal
+        .flush(nas_history::now_unix())
+        .map_err(|e| e.to_string())
+}
+
+/// `PostToolUse`, mesmo matcher: procura o registro pendente do
+/// `pre-tool-use` com o mesmo `tool_use_id`. **Par encontrado**: a
+/// diferença entre o conteúdo de antes (do `pre`) e o de agora é do
+/// agente — grava `Author::Ai`, confirmada (bracketada por conteúdo,
+/// ADR 0009 §4/§5). **Sem par**: não há "antes" com prova — cai pra
+/// `Author::External`, desconhecida. Nos dois casos, chama
+/// `record_last_save` com o autor de fato gravado (issue #28, pro
+/// `nas-term` não duplicar esta mudança como `External` de novo).
+fn post_tool_use(input: &str) -> Result<(), String> {
+    let payload: ToolUsePayload = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    if !WATCHED_TOOLS.contains(&payload.tool_name.as_str()) {
+        return Ok(());
+    }
+    let Some(file_path) = &payload.tool_input.file_path else {
+        return Ok(());
+    };
+
+    let project = ProjectId::discover(Path::new(&payload.cwd)).map_err(|e| e.to_string())?;
+    let state_home = nas_history::state_home().map_err(|e| e.to_string())?;
+    let history_dir = project
+        .ensure_history_dir(&state_home)
+        .map_err(|e| e.to_string())?;
+
+    let Some(canonical) = resolve_in_project(project.root(), Path::new(&payload.cwd), file_path)
+    else {
+        return Ok(());
+    };
+    let file = canonical.display().to_string();
+
+    let current = match std::fs::read(&canonical) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err.to_string()),
+    };
+    let Ok(current_text) = std::str::from_utf8(&current) else {
+        return Ok(());
+    };
+
+    // Só conta como par se o `tool_use_id` **e** o arquivo baterem —
+    // defensivo contra um `tool_use_id` reaproveitado por engano pra
+    // outro arquivo (não deveria acontecer, ADR 0009 §5).
+    let pending = nas_history::take_pending(&history_dir, &payload.tool_use_id)
+        .map_err(|e| e.to_string())?
+        .filter(|p| p.file == file);
+
+    let author = match pending {
+        Some(pending) => {
+            record_confirmed_edit(
+                &history_dir,
+                &file,
+                &pending,
+                current_text,
+                &payload.session_id,
+            )?;
+            Author::Ai {
+                agent: AGENT.to_string(),
+                session: payload.session_id,
+            }
+        }
+        None => {
+            record_unpaired_edit(&history_dir, &file, current_text)?;
+            Author::External
+        }
+    };
+
+    nas_history::record_last_save(&history_dir, &file, &current, author).map_err(|e| e.to_string())
+}
+
+fn record_confirmed_edit(
+    history_dir: &Path,
+    file: &str,
+    pending: &nas_history::PendingEdit,
+    current_text: &str,
+    session: &str,
+) -> Result<(), String> {
+    let before =
+        nas_history::read_object(history_dir, &pending.content_hash).map_err(|e| e.to_string())?;
+    let before_text = String::from_utf8_lossy(&before).into_owned();
+    if before_text == current_text {
+        return Ok(()); // nada mudou de fato — sem entrada a gravar.
+    }
+
+    let author = Author::Ai {
+        agent: AGENT.to_string(),
+        session: session.to_string(),
+    };
+    let mut journal = nas_history::Journal::open(history_dir).map_err(|e| e.to_string())?;
+    journal
+        .record(
+            nas_history::now_unix(),
+            author,
+            "hook-edit",
+            file.to_string(),
+            0,
+            before_text.chars().count(),
+            before_text,
+            current_text.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+    journal
+        .flush(nas_history::now_unix())
+        .map_err(|e| e.to_string())
+}
+
+fn record_unpaired_edit(history_dir: &Path, file: &str, current_text: &str) -> Result<(), String> {
+    // Sem par, não há conteúdo de antes conhecido (ADR 0009 §5) — se
+    // `file` nunca foi rastreado por nenhuma chamada anterior,
+    // rastreia agora com o que há: o conteúdo **depois** da edição
+    // (o único que se tem), em vez de deixar o arquivo pra sempre de
+    // fora de `originals::list` (o que o tornaria irrecuperável por
+    // qualquer checkpoint futuro). Sem efeito se já estava rastreado.
+    nas_history::ensure_tracked(history_dir, file, Some(current_text.as_bytes()))
+        .map_err(|e| e.to_string())?;
+
+    let last = nas_history::get_last_save(history_dir, file).map_err(|e| e.to_string())?;
+    let already_known = last
+        .as_ref()
+        .map(|l| l.hash == nas_history::hash_content(current_text.as_bytes()))
+        .unwrap_or(false);
+    if already_known {
+        return Ok(());
+    }
+
+    let mut journal = nas_history::Journal::open(history_dir).map_err(|e| e.to_string())?;
+    journal
+        .record(
+            nas_history::now_unix(),
+            Author::External,
+            "external-change",
+            file.to_string(),
+            0,
+            0,
+            "",
+            current_text.to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+    journal
+        .flush(nas_history::now_unix())
+        .map_err(|e| e.to_string())
+}
+
+/// Resolve `file_path` (absoluto, ou relativo a `cwd`) pro caminho
+/// canônico, e confere que o resultado continua dentro da raiz do
+/// projeto — "caminhos fora da raiz do projeto são ignorados" (ADR
+/// 0009 §5). `None` nesse caso, ou se o caminho não puder ser
+/// resolvido (nenhum ancestral existente). Mesmo algoritmo de
+/// `nas-commands::context::Workspace::resolve`/`canonicalize_lenient`
+/// (tolerante a um caminho que ainda não existe — o `Write` de um
+/// arquivo novo); reimplementado aqui, pequeno o bastante, pra não
+/// criar uma dependência de `nas-term` em `nas-commands` só por isto.
+fn resolve_in_project(project_root: &Path, cwd: &Path, file_path: &str) -> Option<PathBuf> {
+    let candidate = Path::new(file_path);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    let canonical_root = project_root.canonicalize().ok()?;
+    let canonical = canonicalize_lenient(&joined).ok()?;
+    canonical.starts_with(&canonical_root).then_some(canonical)
+}
+
+fn canonicalize_lenient(path: &Path) -> io::Result<PathBuf> {
+    if let Ok(canonical) = path.canonicalize() {
+        return Ok(canonical);
+    }
+    let mut remainder = Vec::new();
+    let mut ancestor = path.to_path_buf();
+    loop {
+        let file_name = ancestor
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "caminho inválido"))?
+            .to_owned();
+        remainder.push(file_name);
+        let Some(parent) = ancestor.parent().map(Path::to_path_buf) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "nenhum ancestral existente",
+            ));
+        };
+        if let Ok(canonical_parent) = parent.canonicalize() {
+            let mut result = canonical_parent;
+            for part in remainder.into_iter().rev() {
+                result.push(part);
+            }
+            return Ok(result);
+        }
+        ancestor = parent;
+    }
+}
