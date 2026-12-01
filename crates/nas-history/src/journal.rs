@@ -7,9 +7,10 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::author::Author;
+use crate::evidence::Evidence;
 
 /// Duas transações consecutivas do mesmo autor/comando/arquivo se
 /// juntam numa entrada só se a diferença entre o fim de uma e o
@@ -24,8 +25,9 @@ const BATCH_INTERVAL_SECONDS: u64 = 1;
 
 /// Uma entrada do journal: o suficiente pra reconstruir o texto, não
 /// só metadados — docs/decisions/0005 §3. `removed` é o texto que
-/// estava em `[from, to)` antes; `inserted` é o texto novo.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// estava em `[from, to)` antes; `inserted` é o texto novo. `evidence`
+/// é o nível de certeza da autoria — docs/decisions/0009 §4.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JournalEntry {
     pub ts_start: u64,
     pub ts_end: u64,
@@ -36,6 +38,51 @@ pub struct JournalEntry {
     pub to: usize,
     pub removed: String,
     pub inserted: String,
+    pub evidence: Evidence,
+}
+
+/// Desserialização manual (em vez de `#[derive(Deserialize)]`): uma
+/// entrada gravada antes de `evidence` existir não tem esse campo no
+/// JSON — lida como o nível que o próprio autor já implica
+/// (`Evidence::for_author`, ADR 0009 §4), em vez de exigir a migração
+/// de journals antigos.
+impl<'de> Deserialize<'de> for JournalEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            ts_start: u64,
+            ts_end: u64,
+            author: Author,
+            command: String,
+            file: String,
+            from: usize,
+            to: usize,
+            removed: String,
+            inserted: String,
+            #[serde(default)]
+            evidence: Option<Evidence>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let evidence = raw
+            .evidence
+            .unwrap_or_else(|| Evidence::for_author(&raw.author));
+        Ok(JournalEntry {
+            ts_start: raw.ts_start,
+            ts_end: raw.ts_end,
+            author: raw.author,
+            command: raw.command,
+            file: raw.file,
+            from: raw.from,
+            to: raw.to,
+            removed: raw.removed,
+            inserted: raw.inserted,
+            evidence,
+        })
+    }
 }
 
 /// Agora, em segundos desde a época Unix — pra quem chama `record`
@@ -129,6 +176,7 @@ impl Journal {
         }
 
         self.close_open();
+        let evidence = Evidence::for_author(&author);
         self.open = Some(JournalEntry {
             ts_start: now,
             ts_end: now,
@@ -139,6 +187,7 @@ impl Journal {
             to,
             removed,
             inserted,
+            evidence,
         });
         self.maybe_flush(now)
     }
@@ -498,6 +547,77 @@ mod tests {
             "o Drop deveria ter feito flush de melhor esforço"
         );
         assert_eq!(entries[0].inserted, "a");
+    }
+
+    #[test]
+    fn record_preenche_evidence_a_partir_do_autor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path()).unwrap();
+        user_entry(&mut journal, 100, "insert", 0, 0, "", "a");
+        journal
+            .record(
+                100,
+                Author::External,
+                "external-change",
+                "outro.txt",
+                0,
+                0,
+                "",
+                "x",
+            )
+            .unwrap();
+        journal.flush(100).unwrap();
+
+        let entries = read_entries(&journal_path(dir.path())).unwrap();
+        assert_eq!(entries[0].author, Author::User);
+        assert_eq!(entries[0].evidence, Evidence::Confirmed);
+        assert_eq!(entries[1].author, Author::External);
+        assert_eq!(entries[1].evidence, Evidence::Unknown);
+    }
+
+    #[test]
+    fn entrada_antiga_sem_o_campo_evidence_e_lida_pelo_autor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path());
+        fs::create_dir_all(dir.path()).unwrap();
+        // Duas linhas no formato de antes de `evidence` existir — uma
+        // de `User`, outra de `External` — pra conferir a
+        // compatibilidade dos dois casos descritos na ADR 0009 §4.
+        let raw = concat!(
+            r#"{"ts_start":1,"ts_end":1,"author":{"kind":"user"},"command":"insert","file":"a.txt","from":0,"to":0,"removed":"","inserted":"a"}"#,
+            "\n",
+            r#"{"ts_start":2,"ts_end":2,"author":{"kind":"external"},"command":"external-change","file":"b.txt","from":0,"to":0,"removed":"","inserted":"b"}"#,
+            "\n",
+        );
+        fs::write(&path, raw).unwrap();
+
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].author, Author::User);
+        assert_eq!(entries[0].evidence, Evidence::Confirmed);
+        assert_eq!(entries[1].author, Author::External);
+        assert_eq!(entries[1].evidence, Evidence::Unknown);
+    }
+
+    #[test]
+    fn entrada_antiga_de_ai_sem_o_campo_evidence_e_lida_como_confirmada() {
+        // Entradas de `Ai` gravadas antes desta ADR (hoje só em teste,
+        // já que a IA de verdade só chega com os hooks) eram tão
+        // "conhecidas" quanto `User` — nunca houve uma noção de
+        // incerteza antes. Compatibilidade: confirmada, não
+        // desconhecida.
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path());
+        let raw = concat!(
+            r#"{"ts_start":1,"ts_end":1,"author":{"kind":"ai","agent":"claude-code","session":"s1"},"#,
+            r#""command":"edit","file":"a.txt","from":0,"to":0,"removed":"","inserted":"a"}"#,
+            "\n",
+        );
+        fs::write(&path, raw).unwrap();
+
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].evidence, Evidence::Confirmed);
     }
 
     #[test]

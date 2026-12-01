@@ -27,6 +27,8 @@
 mod atomic;
 mod author;
 mod checkpoint;
+mod evidence;
+mod hook_pending;
 mod journal;
 mod last_save;
 mod lock;
@@ -46,6 +48,8 @@ pub use checkpoint::{
     file_text_at_checkpoint, hash_content, list as list_checkpoints, prune, prune_with_limits,
     read_object, text_hunks,
 };
+pub use evidence::Evidence;
+pub use hook_pending::{PendingEdit, record_pending, take_pending};
 pub use journal::{Journal, JournalEntry, file_history, journal_path, now_unix, read_entries};
 pub use last_save::{LastSave, get_last_save, record_last_save};
 pub use originals::{OriginalEntry, ensure_tracked, get as get_tracked, list as list_tracked};
