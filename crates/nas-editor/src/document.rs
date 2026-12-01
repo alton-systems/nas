@@ -433,6 +433,44 @@ impl Document {
         self.rope.len_bytes()
     }
 
+    /// A largura visual (em células de terminal) do trecho entre
+    /// `from` e `to` (em caracteres) — a mesma conta de
+    /// `cursor_visual_column`, generalizada pra qualquer intervalo,
+    /// não só "do início da linha até o cursor". Pensado pra quem
+    /// quebra linha visualmente (`nas-term`, docs/decisions/0011-quebra-de-linha.md)
+    /// achar a coluna do cursor relativa a um trecho visual
+    /// específico de uma linha, não a linha inteira.
+    pub fn visual_width_between(&self, from: usize, to: usize) -> usize {
+        grapheme_width_between(&self.rope, from, to)
+    }
+
+    /// O inverso de [`Document::visual_width_between`]: o
+    /// deslocamento (em caracteres) dentro de `from..to` que fica em
+    /// `target_column` colunas visuais a partir de `from` — mesmo
+    /// cálculo que `move_up`/`move_down` já usam pra preservar a
+    /// coluna visual entre linhas, mas sobre um intervalo arbitrário
+    /// em vez de presos ao início/fim de uma linha inteira, e sem
+    /// mover o cursor (só devolve o deslocamento).
+    pub fn char_offset_for_visual_column(
+        &self,
+        from: usize,
+        to: usize,
+        target_column: usize,
+    ) -> usize {
+        let mut pos = from;
+        let mut width = 0;
+        while pos < to {
+            let next = graphemes::next_grapheme_boundary(self.rope.slice(..), pos);
+            let grapheme_width = grapheme_width_between(&self.rope, pos, next);
+            if width + grapheme_width > target_column {
+                break;
+            }
+            width += grapheme_width;
+            pos = next;
+        }
+        pos
+    }
+
     /// Texto da linha `idx` (0-indexada), sem o terminador de linha.
     pub fn line(&self, idx: usize) -> Cow<'_, str> {
         let start = self.rope.line_to_char(idx);
@@ -778,19 +816,7 @@ impl Document {
     fn move_to_visual_column_on_line(&mut self, line: usize, target_column: usize) {
         let line_start = self.rope.line_to_char(line);
         let line_end = line_ending::line_end_char_index(&self.rope.slice(..), line);
-
-        let mut pos = line_start;
-        let mut width = 0;
-        while pos < line_end {
-            let next = graphemes::next_grapheme_boundary(self.rope.slice(..), pos);
-            let grapheme_width = grapheme_width_between(&self.rope, pos, next);
-            if width + grapheme_width > target_column {
-                break;
-            }
-            width += grapheme_width;
-            pos = next;
-        }
-        self.cursor = pos;
+        self.cursor = self.char_offset_for_visual_column(line_start, line_end, target_column);
     }
 
     /// Insere uma quebra de linha no estilo do arquivo aberto (CRLF se o
@@ -1124,6 +1150,27 @@ mod tests {
         assert_eq!(doc.char_to_line(2), 1);
         assert_eq!(doc.line_to_byte(1), 3);
         assert_eq!(doc.len_bytes(), "á\nb".len());
+    }
+
+    #[test]
+    fn visual_width_between_e_char_offset_for_visual_column_sao_inversos() {
+        let mut doc = Document::empty();
+        // "ab猫cd" (5 caracteres) — "猫" é largura 2 (CJK); o resto,
+        // largura 1 cada. Larguras acumuladas: a=1 b=2 猫=4 c=5 d=6.
+        for ch in "ab猫cd".chars() {
+            doc.insert_char(ch);
+        }
+        assert_eq!(doc.visual_width_between(0, 5), 6);
+        // Uma coluna alvo que cai *dentro* de um grapheme largo arredonda
+        // pro início dele, nunca o atravessa (mesma regra de
+        // `move_to_visual_column_on_line`).
+        assert_eq!(doc.char_offset_for_visual_column(0, 5, 2), 2);
+        assert_eq!(doc.char_offset_for_visual_column(0, 5, 3), 2);
+        assert_eq!(doc.char_offset_for_visual_column(0, 5, 4), 3);
+        // Um intervalo que não começa no início da linha também funciona
+        // — é o que uma linha visual (um segmento de uma quebra) usa.
+        assert_eq!(doc.visual_width_between(3, 5), 2);
+        assert_eq!(doc.char_offset_for_visual_column(3, 5, 1), 4);
     }
 
     #[test]
