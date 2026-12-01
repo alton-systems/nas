@@ -120,6 +120,25 @@ mod tests {
     }
 
     #[test]
+    fn aceita_os_tres_valores_de_wrap() {
+        for value in ["auto", "on", "off"] {
+            let values = parse_config_toml(&file(), &format!("wrap = \"{value}\"\n"), false)
+                .unwrap_or_else(|errors| panic!("wrap = {value:?} deveria validar: {errors:?}"));
+            assert_eq!(
+                values.get("wrap"),
+                Some(&OptionValue::Str(value.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_com_valor_desconhecido_e_erro() {
+        let errors = parse_config_toml(&file(), "wrap = \"sempre\"\n", false).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("valor desconhecido"));
+    }
+
+    #[test]
     fn chave_desconhecida_sugere_a_mais_parecida() {
         let errors = parse_config_toml(&file(), "tabwidth = 2\n", false).unwrap_err();
         assert_eq!(errors.len(), 1);
