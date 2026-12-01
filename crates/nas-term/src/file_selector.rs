@@ -81,21 +81,44 @@ impl FileSelector {
         selector
     }
 
-    /// Digitar um caractere só pode *reduzir* quem já batia (um padrão
-    /// mais longo nunca bate onde o prefixo dele não batia, na busca
-    /// por subsequência do `nucleo`) — então, sem nada novo vindo da
-    /// varredura, reclassificar só precisa repontuar quem já estava
-    /// visível, não `display` inteiro. É a diferença entre um
+    /// Digitar um caractere só pode *reduzir* quem já batia — na busca
+    /// por subsequência pura do `nucleo` (`Pattern::new`, sem nenhum
+    /// caractere que mude como o padrão é interpretado: espaço separa
+    /// em mais de um termo exigido, e `\` escapa um espaço, virando
+    /// parte literal do termo anterior em vez de separá-lo). Sem nada
+    /// disso, reclassificar só precisa repontuar quem já estava
+    /// visível, não `display` inteiro — a diferença entre um
     /// repositório de 50 mil arquivos continuar respondendo tecla a
-    /// tecla ou não: a primeira tecla ainda pontua tudo (não tem o que
-    /// estreitar ainda), mas a partir da segunda o conjunto já
-    /// encolheu. Um lote novo da varredura invalida esse atalho (um
-    /// arquivo que acabou de chegar nunca foi pontuado), daí a
-    /// reclassificação completa nesse caso.
+    /// tecla ou não.
+    ///
+    /// `Pattern::new` (ao contrário de `Pattern::parse`) não dá
+    /// nenhum sentido especial a `!`/`^`/`$`/`'` — são literais, só
+    /// mais caractere pra bater por subsequência, e aí a suposição
+    /// continua valendo. `\` é diferente: sozinha, uma `\` entra no
+    /// termo como caractere literal (passa a exigir uma "\" de
+    /// verdade no arquivo); mas a mesma `\` seguida de um espaço é
+    /// **reinterpretada** — o par `\ ` vira um espaço literal, não
+    /// mais "precisa de uma barra invertida" (`Atom::new_inner`,
+    /// `split_once("\\ ")`). Então o conjunto que bate em `"a\\"` e o
+    /// conjunto que bate em `"a\\ "` não têm relação de subconjunto
+    /// nenhuma — só repontuar quem já batia em `"a\\"` perderia quem
+    /// bate em `"a\\ "` mas não tinha uma barra invertida (revisão do
+    /// PR "seletor-de-arquivos": achado com `"a\\"` -> `"a\\ "`, ver
+    /// o teste `narrowing_nao_perde_match_quando_barra_invertida_
+    /// escapa_o_espaco_seguinte`). Qualquer um dos seis caracteres de
+    /// `has_nucleo_syntax` cai pro rerank completo — mais conservador
+    /// que o estritamente necessário (só `\` importa de verdade aqui),
+    /// mas simples e também correto se o código um dia trocar pra
+    /// `Pattern::parse`, onde os outros quatro passam a importar.
+    /// Checado antes *e* depois da tecla — apagar a `\` de um termo
+    /// também pode alargar o que vinha de antes (`backspace` já
+    /// sempre faz rerank completo, mas documentado aqui porque é a
+    /// mesma suposição).
     pub fn push_char(&mut self, c: char) {
         let arrived = self.absorb_pending();
+        let had_special_syntax = has_nucleo_syntax(&self.query);
         self.query.push(c);
-        if arrived {
+        if arrived || had_special_syntax || has_nucleo_syntax(&self.query) {
             self.rerank();
         } else {
             self.rerank_narrowing();
@@ -223,6 +246,16 @@ impl FileSelector {
         }
         changed
     }
+}
+
+/// Se `query` tem algum caractere que pode mudar como `rank` (via
+/// `Pattern::new`) interpreta o padrão, não só adicionar mais um
+/// caractere literal pra bater por subsequência — ver o comentário de
+/// `push_char` pra qual desses de fato importa hoje (`\`, por escapar
+/// um espaço seguinte) e por que os outros entram mesmo assim
+/// (defesa, caso o código passe a usar `Pattern::parse`).
+fn has_nucleo_syntax(query: &str) -> bool {
+    query.contains([' ', '!', '^', '$', '\'', '\\'])
 }
 
 /// A ordem de exibição: busca vazia mostra `display` na própria ordem
@@ -386,6 +419,95 @@ mod tests {
             Some("widget.rs"),
             "o nome do arquivo bateu direto — devia vir antes de um match só no caminho: {found:?}"
         );
+    }
+
+    /// Reprodução concreta do que `has_nucleo_syntax` existe pra
+    /// evitar: nosso `rank` usa `Pattern::new` (não `Pattern::parse`),
+    /// então `!`/`^`/`$`/`'` são literais — o `nucleo` não nega nem
+    /// ancora nada com eles aqui. Mas `Pattern::new` ainda escapa um
+    /// espaço com `\` (`Atom::new_inner`, "whitespaces can be escaped
+    /// with `\`"), e é aí que a suposição de `push_char` quebra: uma
+    /// `\` sozinha entra no padrão como caractere literal (precisa de
+    /// uma `\` de verdade no arquivo), mas a mesma `\` seguida de um
+    /// espaço muda de ideia *retroativamente* — o par `\ ` é
+    /// reinterpretado como um espaço literal, não mais como "precisa
+    /// de uma barra invertida". Resultado: `"a\\"` só bate em
+    /// `a\x.txt` (tem a barra); `"a\\ "` só bate em `a x.txt` (tem o
+    /// espaço) — dois conjuntos sem relação de subconjunto nenhuma, só
+    /// repontuar quem já batia em `"a\\"` nunca acharia `a x.txt`.
+    #[test]
+    fn narrowing_nao_perde_match_quando_barra_invertida_escapa_o_espaco_seguinte() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "").unwrap();
+        fs::write(dir.path().join("a\\x.txt"), "").unwrap(); // barra invertida literal
+        fs::write(dir.path().join("a x.txt"), "").unwrap(); // espaço literal
+        fs::write(dir.path().join("zzz.txt"), "").unwrap(); // nem tem "a"
+
+        let mut selector = FileSelector::new(dir.path().to_path_buf(), vec![]);
+        wait_for_scan(&mut selector);
+
+        selector.push_char('a');
+        selector.push_char('\\'); // agora exige uma "\" literal depois do "a"
+        assert_eq!(names(&selector), vec!["a\\x.txt"]);
+
+        selector.push_char(' '); // a "\" escapa este espaço: o padrão final pede um espaço literal, não mais a barra
+        assert_eq!(
+            names(&selector),
+            vec!["a x.txt"],
+            "\"a\\ \" devia bater em quem tem um espaço depois do \"a\" — não em quem batia em \"a\\\" antes"
+        );
+    }
+
+    /// Mesma garantia acima, mas tecla a tecla contra um `rank`
+    /// completo de verdade (não só um caso escolhido a dedo) — pega
+    /// qualquer outra consulta que algum dia reintroduza uma
+    /// suposição errada sobre o que `push_char` pode estreitar com
+    /// segurança, mesmo sem um exemplo concreto de arquivos pra ela.
+    #[test]
+    fn narrowing_bate_com_rerank_completo_tecla_a_tecla() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "a.txt",
+            "ab.txt",
+            "a\\x.txt",
+            "a x.txt",
+            "b.txt",
+            "ba.txt",
+            "bz.txt",
+            "xyz.txt",
+            "foo.txt",
+            "foobar.txt",
+            "readme.md",
+        ] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+
+        let mut selector = FileSelector::new(dir.path().to_path_buf(), vec![]);
+        wait_for_scan(&mut selector);
+        let all_candidates: Vec<usize> = (0..selector.display.len()).collect();
+
+        for query in [
+            "a !", "a !b", "!b", "!ba", "foo", "foo$", "a b", "a\\ b", "a\\ ",
+        ] {
+            while !selector.query.is_empty() {
+                selector.backspace();
+            }
+            for c in query.chars() {
+                selector.push_char(c);
+                let mut ground_truth_matcher = Matcher::new(Config::DEFAULT);
+                let expected = rank(
+                    &selector.display,
+                    &all_candidates,
+                    &selector.query,
+                    &mut ground_truth_matcher,
+                );
+                assert_eq!(
+                    selector.visible, expected,
+                    "query completa {query:?}, parcial {:?}: o atalho divergiu do rerank completo",
+                    selector.query
+                );
+            }
+        }
     }
 
     #[test]
