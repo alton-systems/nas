@@ -33,7 +33,11 @@ as centenas de padrões de função/variável/construtor que o
 onde apontar aqui, e mantê-los seria destaque morto. Adicionar um
 escopo novo é: (a) uma linha no `highlights.scm` da linguagem, (b)
 uma variante em `nas_syntax::Scope` com a chave em `Scope::key`, (c)
-uma entrada na tabela de tema (`nas-config`, §5).
+uma entrada na tabela de tema (`nas-config`, §5). Os dois arquivos
+foram conferidos contra o `highlights.scm` oficial de cada gramática
+(`tree-sitter-rust`/`tree-sitter-toml-ng`, ambos MIT) só pra achar os
+nomes certos de nó/token — nunca copiados; o cabeçalho de cada
+`highlights.scm` deste crate credita a fonte.
 
 **Markdown, por escaneamento de texto** — mesma razão que
 `crate::markdown` já usa pra títulos (`list_symbols`, etapa 3f-prep):
@@ -80,20 +84,42 @@ barato o bastante sem eles — ver "Fora de escopo"):
   é `criterion` (o projeto não usa), só uma rede de segurança contra
   o destaque voltar a reanalisar o arquivo inteiro a cada tecla.
 
-### 3. `nas_editor::Document` ganha um "último câmbio pendente"
+### 3. `nas_editor::Document` ganha uma fila de câmbios pendentes
 
 Pra alimentar o parse incremental sem duplicar lógica de edição em
-`nas-term`: `Document::apply` (o único caminho que toda edição
-de verdade passa — inserir, apagar, `replace_all`/`replace_region`)
-e `Document::undo` agora guardam o `TextChange` que acabaram de
-produzir em `pending_change`; `Document::take_pending_change` o
-devolve e limpa. `nas-term` (`App::sync_highlighter`, chamado uma
-vez por frame, antes de desenhar) consome isso e alimenta o
-`Highlighter` do buffer ativo. Três acessores novos, puramente
-geométricos (`char_to_byte`, `char_to_line`, `line_to_byte` — mais
-`len_bytes`), deixam quem chama converter a posição em caracteres de
-um `TextChange` pra bytes/linha sem o `Document` precisar saber o que
-é um `InputEdit` — ele continua sem saber que Tree-sitter existe.
+`nas-term`: `Document::apply` (o único caminho que toda edição de
+verdade passa — inserir, apagar, `replace_all`/`replace_region`) e
+`Document::undo` agora empilham o `TextChange` que acabaram de
+produzir em `pending_changes` (`Vec`, em ordem) e incrementam
+`revision` (contador, nunca reiniciado); `Document::take_pending_changes`
+devolve a fila inteira e a esvazia. Um acessor extra,
+`Document::revision`, deixa quem consome confirmar que não perdeu
+nenhuma edição no caminho.
+
+**Fila, não um valor só** — revisão do PR #47: a primeira versão
+guardava só a última edição (`Option<TextChange>`, sobrescrita a cada
+`apply`/`undo`) e só sincronizava o buffer ativo
+(`App::sync_highlighter`). Um buffer que não está na tela também pode
+receber mais de uma edição antes do próximo frame — rejeitar dois
+trechos de uma revisão chama `replace_all` duas vezes no buffer do
+arquivo afetado, por exemplo — e as duas versões antigas perdiam a
+primeira (ou todas, se o buffer nunca fosse sincronizado): a árvore
+do destaque ficava descrevendo um texto que já não existia mais,
+cores erradas até a próxima edição tocar aquela região.
+
+`App::sync_highlighters` (plural) agora sincroniza **todo** buffer a
+cada frame, não só o ativo, e `Buffer::sync_highlighter` consome a
+fila inteira de uma vez, emendando cada `TextChange` (por posição e
+texto, igual a `nas_syntax::Edit`) sobre uma cópia do texto que o
+`Highlighter` conhece (`Buffer::highlighted_source`, avançada uma
+emenda por vez). Duas redes de segurança, puramente defensivas —
+nunca deveriam disparar dado o design acima, mas o custo de checá-las
+é baixo: uma fila maior que `MAX_INCREMENTAL_BATCH` (64) ou uma
+`Document::revision` que não bate com `highlighter_revision + fila.len()`
+fazem `Buffer::sync_highlighter` desistir da sequência incremental e
+reanalisar o arquivo inteiro a partir do texto atual — sempre
+correto, só mais caro, e só deveria acontecer numa rajada grande de
+edições de fundo, nunca no caminho comum (digitar no buffer ativo).
 
 ### 4. Camadas: destaque é a base
 
@@ -198,9 +224,10 @@ desconhecida.
 - Nova dependência `tree-sitter-toml-ng` em `nas-syntax`; `nas-term`
   passa a depender de `nas-syntax` direto (antes só `nas-commands`
   dependia, pra símbolos).
-- `nas_editor::Document` ganha `pending_change`/`take_pending_change`
-  e quatro acessores geométricos novos (§3) — API maior, mas nenhum
-  método existente mudou de assinatura.
+- `nas_editor::Document` ganha `pending_changes`/`take_pending_changes`
+  (fila, não um valor só — §3), `revision` e quatro acessores
+  geométricos novos — API maior, mas nenhum método existente mudou
+  de assinatura.
 - `nas-config` ganha `theme.rs` (`Theme`, `Style`,
   `RESERVED_STATE_COLORS`) e a opção `syntax`; `Loaded` ganha `theme`
   e `user_theme_path`, e `warnings` passa a carregar tanto erros de
