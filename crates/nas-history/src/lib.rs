@@ -33,6 +33,7 @@ mod journal;
 mod last_save;
 mod lock;
 mod originals;
+mod path;
 mod permissions;
 mod project;
 mod restore;
@@ -49,10 +50,11 @@ pub use checkpoint::{
     read_object, text_hunks,
 };
 pub use evidence::Evidence;
-pub use hook_pending::{PendingEdit, record_pending, take_pending};
+pub use hook_pending::{PendingEdit, purge_stale_pending, record_pending, take_pending};
 pub use journal::{Journal, JournalEntry, file_history, journal_path, now_unix, read_entries};
 pub use last_save::{LastSave, get_last_save, record_last_save};
 pub use originals::{OriginalEntry, ensure_tracked, get as get_tracked, list as list_tracked};
+pub use path::canonicalize_lenient;
 pub use permissions::{
     PermissionDecision, PermissionDecisionEntry, PermissionSource, PermissionsError,
     PermissionsPolicy, ensure_template as ensure_permissions_template, load as load_permissions,

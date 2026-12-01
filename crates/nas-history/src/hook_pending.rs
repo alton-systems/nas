@@ -84,6 +84,48 @@ pub fn take_pending(history_dir: &Path, tool_use_id: &str) -> io::Result<Option<
     }
 }
 
+/// Apaga todo registro pendente mais antigo que `max_age_secs` (pela
+/// `mtime` do arquivo) — um pendente órfão: uma edição que o
+/// `PreToolUse` capturou mas cujo `PostToolUse` nunca chegou a rodar
+/// (recusada ou negada pelo usuário, no Claude Code), já que só o
+/// `PostToolUse` consome (`take_pending`) o registro. Sem isto,
+/// `hook_pending/` acumula pra sempre. Chamado em `SessionStart`, onde
+/// alguns milissegundos extras não importam; melhor esforço — um
+/// registro que falha ao ler ou remover só fica pra próxima chamada,
+/// nunca propaga erro (mesma filosofia de "falhar aberto" do resto do
+/// hook).
+pub fn purge_stale_pending(history_dir: &Path, now: u64, max_age_secs: u64) -> io::Result<usize> {
+    let _lock = crate::lock::HistoryLock::acquire(history_dir)?;
+    let dir = pending_dir(history_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let age_secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since_epoch| now.saturating_sub(since_epoch.as_secs()))
+            .unwrap_or(0);
+        if age_secs > max_age_secs && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +172,43 @@ mod tests {
     fn sem_nenhum_pendente_e_none() {
         let dir = tempfile::tempdir().unwrap();
         assert!(take_pending(dir.path(), "nunca-existiu").unwrap().is_none());
+    }
+
+    #[test]
+    fn purge_stale_pending_apaga_so_os_mais_velhos_que_o_limite() {
+        let dir = tempfile::tempdir().unwrap();
+        record_pending(dir.path(), "velho", "a.txt", b"v").unwrap();
+        record_pending(dir.path(), "novo", "b.txt", b"n").unwrap();
+
+        // Volta a mtime do registro "velho" pra mais de 24h atrás —
+        // um pendente órfão de uma edição recusada há muito tempo.
+        let old_path = entry_path(dir.path(), "velho");
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        std::fs::File::open(&old_path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let removed =
+            purge_stale_pending(dir.path(), crate::journal::now_unix(), 24 * 60 * 60).unwrap();
+        assert_eq!(removed, 1);
+
+        assert!(
+            take_pending(dir.path(), "velho").unwrap().is_none(),
+            "o pendente velho deveria ter sido apagado"
+        );
+        assert!(
+            take_pending(dir.path(), "novo").unwrap().is_some(),
+            "o pendente novo não deveria ter sido tocado"
+        );
+    }
+
+    #[test]
+    fn purge_stale_pending_sem_pasta_nao_falha() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            purge_stale_pending(dir.path(), crate::journal::now_unix(), 86400).unwrap(),
+            0
+        );
     }
 }

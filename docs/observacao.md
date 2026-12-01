@@ -74,14 +74,19 @@ desta etapa.
 - **`SessionStart`**: cria o checkpoint "antes da sessão de
   claude-code" — o mesmo que `Ctrl+t v` usa como "antes" padrão na
   revisão (ADR 0008 §1). Idempotente por sessão: retomar a mesma
-  sessão não duplica o checkpoint.
+  sessão não duplica o checkpoint. Também apaga, em `hook_pending/`,
+  todo registro pendente com mais de 24h (pela `mtime`) — o "antes" de
+  um `PreToolUse` cujo `PostToolUse` nunca chegou a rodar (edição
+  recusada ou negada pelo usuário, no Claude Code).
 - **`PreToolUse`**/**`PostToolUse`** (`Edit`, `Write`, `MultiEdit`,
   `NotebookEdit`): o par confirma a autoria de uma edição do agente —
   o conteúdo de antes (capturado no `PreToolUse`) e o de depois (lido
   no `PostToolUse`) bracketam exatamente a mudança, pelo mesmo
   `tool_use_id` nos dois. Sem o par completo, a mudança cai para
   `Author::External`, desconhecida — nunca atribuída ao agente sem
-  essa prova (ADR 0009 §4).
+  essa prova (ADR 0009 §4). `NotebookEdit` manda o arquivo em
+  `tool_input.notebook_path`, não `tool_input.file_path` como as
+  outras três — o hook aceita os dois nomes.
 
 ## Falhar aberto e rápido
 
