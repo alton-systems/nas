@@ -23,6 +23,12 @@ const HINT_KEY_COLOR: Color = Color::Yellow;
 const HINT_DESTRUCTIVE_COLOR: Color = Color::Red;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    // Mantém o destaque de sintaxe do buffer ativo em sincronia com a
+    // última edição (docs/decisions/0010) antes de qualquer outra
+    // coisa ser desenhada — `sync_highlighter` é barato (só reage se
+    // houver uma mudança pendente de verdade).
+    app.sync_highlighter();
+
     let root = frame.area();
 
     if let Some(overlay) = &app.overlay {
@@ -260,14 +266,40 @@ fn draw_gutter(frame: &mut Frame, area: Rect, app: &App, gutter_width: usize) {
 fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
     let selection = app.document().selection_range();
     let is_review = app.modal.state() == ModalState::Review;
-    let lines: Vec<Line> = visible_line_range(app, area.height as usize)
+    let line_range = visible_line_range(app, area.height as usize);
+
+    // Uma consulta só, cobrindo a tela inteira (item 2 do roadmap da
+    // etapa: "destaque só das linhas visíveis") — nunca uma por
+    // linha, e nunca o arquivo inteiro.
+    let highlights = if !is_review && app.config().syntax {
+        let source = app.document().full_text();
+        let start_byte = app.document().line_to_byte(line_range.start) as u32;
+        let end_byte = if line_range.end >= app.document().len_lines() {
+            app.document().len_bytes() as u32
+        } else {
+            app.document().line_to_byte(line_range.end) as u32
+        };
+        app.highlighter().highlights(&source, start_byte..end_byte)
+    } else {
+        Vec::new()
+    };
+
+    let lines: Vec<Line> = line_range
         .map(|idx| {
             let text = app.document().line(idx).into_owned();
             if is_review {
                 review_line(text)
             } else {
-                let line_start = app.document().line_start_offset(idx);
-                line_with_selection(text, line_start, selection)
+                let line_start_char = app.document().line_start_offset(idx);
+                let line_start_byte = app.document().line_to_byte(idx);
+                styled_line(
+                    text,
+                    line_start_char,
+                    line_start_byte,
+                    &highlights,
+                    app.theme(),
+                    selection,
+                )
             }
         })
         .collect();
@@ -275,6 +307,119 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(lines).scroll((0, app.scroll_left() as u16)),
         area,
     );
+}
+
+/// O estilo ratatui de um escopo de destaque (`None` = texto normal)
+/// — sempre a partir do escopo `"text"` do tema: cor ausente (ex.:
+/// `heading`/`link`, que só mudam negrito/sublinhado) herda a cor
+/// normal do texto, nunca fica sem cor nenhuma.
+fn resolved_style(theme: &nas_config::Theme, scope_key: Option<&str>) -> Style {
+    let text = theme.style("text");
+    let scope = scope_key.map(|key| theme.style(key)).unwrap_or_default();
+
+    let mut style = Style::default();
+    if let Some((r, g, b)) = scope.fg.or(text.fg) {
+        style = style.fg(Color::Rgb(r, g, b));
+    }
+    if text.bold || scope.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if text.italic || scope.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if text.underline || scope.underline {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
+/// Monta a linha combinando destaque de sintaxe e seleção ativa —
+/// seleção sempre por cima (`Modifier::REVERSED`), sem apagar a cor
+/// do destaque por baixo.
+/// `line_start_char`/`line_start_byte` são a posição absoluta de onde
+/// `text` começa no documento, nas duas unidades que cada camada usa
+/// (seleção em caracteres, destaque em bytes).
+fn styled_line(
+    text: String,
+    line_start_char: usize,
+    line_start_byte: usize,
+    highlights: &[nas_syntax::HighlightSpan],
+    theme: &nas_config::Theme,
+    selection: Option<(usize, usize)>,
+) -> Line<'static> {
+    let line_len_bytes = text.len();
+    if line_len_bytes == 0 {
+        return Line::styled(text, resolved_style(theme, None));
+    }
+    let line_end_byte = line_start_byte + line_len_bytes;
+
+    // Pontos de corte (bytes locais à linha): início/fim de cada
+    // destaque que toca esta linha, mais início/fim da seleção, se
+    // tocar. Os escopos nunca se sobrepõem (cada `highlights.scm`
+    // deste crate cobre nós-folha disjuntos — ver nas-syntax), então
+    // basta achar, pra cada sub-trecho, o único destaque que o cobre.
+    let mut cuts = vec![0usize, line_len_bytes];
+    let mut scoped: Vec<(usize, usize, nas_syntax::Scope)> = Vec::new();
+    for h in highlights {
+        let (hs, he) = (h.start_byte as usize, h.end_byte as usize);
+        if hs < line_end_byte && he > line_start_byte {
+            let local_start = hs.saturating_sub(line_start_byte).min(line_len_bytes);
+            let local_end = he.saturating_sub(line_start_byte).min(line_len_bytes);
+            if local_start < local_end {
+                cuts.push(local_start);
+                cuts.push(local_end);
+                scoped.push((local_start, local_end, h.scope));
+            }
+        }
+    }
+
+    let selection_local = selection.and_then(|(sel_start, sel_end)| {
+        let line_len_chars = text.chars().count();
+        let line_end_char = line_start_char + line_len_chars;
+        if sel_end <= line_start_char || sel_start >= line_end_char {
+            return None;
+        }
+        let local_start_char = sel_start
+            .saturating_sub(line_start_char)
+            .min(line_len_chars);
+        let local_end_char = sel_end.saturating_sub(line_start_char).min(line_len_chars);
+        let char_byte = |n: usize| {
+            text.char_indices()
+                .nth(n)
+                .map(|(byte, _)| byte)
+                .unwrap_or(line_len_bytes)
+        };
+        let (start, end) = (char_byte(local_start_char), char_byte(local_end_char));
+        (start < end).then_some((start, end))
+    });
+    if let Some((start, end)) = selection_local {
+        cuts.push(start);
+        cuts.push(end);
+    }
+
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut spans = Vec::new();
+    for window in cuts.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        let Some(chunk) = text.get(start..end).filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let scope = scoped
+            .iter()
+            .find(|(s, e, _)| *s <= start && end <= *e)
+            .map(|(.., scope)| scope.key());
+        let mut style = resolved_style(theme, scope);
+        if let Some((sel_start, sel_end)) = selection_local
+            && start >= sel_start
+            && end <= sel_end
+        {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        spans.push(Span::styled(chunk.to_string(), style));
+    }
+    Line::from(spans)
 }
 
 /// Uma linha do buffer sintético da revisão (docs/decisions/0008-modo-de-revisao.md
@@ -487,45 +632,6 @@ fn truncate_right(s: &str, max_width: usize) -> String {
     }
     let keep = max_width - 1;
     chars[..keep].iter().collect::<String>() + "…"
-}
-
-/// Monta a linha destacando a parte que cai dentro da seleção ativa
-/// (`line_start` é a posição absoluta, em caracteres, de onde essa
-/// linha começa no documento).
-fn line_with_selection(
-    text: String,
-    line_start: usize,
-    selection: Option<(usize, usize)>,
-) -> Line<'static> {
-    let Some((sel_start, sel_end)) = selection else {
-        return Line::from(text);
-    };
-    let line_len = text.chars().count();
-    let line_end = line_start + line_len;
-    if sel_end <= line_start || sel_start >= line_end {
-        return Line::from(text);
-    }
-
-    let local_start = sel_start.saturating_sub(line_start).min(line_len);
-    let local_end = sel_end.saturating_sub(line_start).min(line_len);
-
-    let chars: Vec<char> = text.chars().collect();
-    let before: String = chars[..local_start].iter().collect();
-    let selected: String = chars[local_start..local_end].iter().collect();
-    let after: String = chars[local_end..].iter().collect();
-
-    let highlight = Style::default().add_modifier(Modifier::REVERSED);
-    let mut spans = Vec::new();
-    if !before.is_empty() {
-        spans.push(Span::raw(before));
-    }
-    if !selected.is_empty() {
-        spans.push(Span::styled(selected, highlight));
-    }
-    if !after.is_empty() {
-        spans.push(Span::raw(after));
-    }
-    Line::from(spans)
 }
 
 /// Corta `s` pela esquerda para caber em `max_width` caracteres, marcando
@@ -1023,6 +1129,100 @@ mod tests {
                 "coluna {col} ({:?}) deveria{} estar destacada",
                 cell.symbol(),
                 if is_selected { "" } else { " não" }
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_colore_comentario_e_segue_a_cor_normal_fora_dele() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "// nota\nx\n").unwrap();
+
+        let mut app = App::with_layout(Document::open(&path).expect("abrir a.rs"), Layout::Qwerty);
+
+        // Altura 4: 1 linha de status + 1 de echo area deixam 2 linhas
+        // de conteúdo — as duas do arquivo (`len_lines` conta 3, pela
+        // quebra final, mas só as duas primeiras têm texto).
+        let backend = TestBackend::new(30, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        let gutter_width = 2; // "1 "/"2 "/"3 " — documento de 3 linhas, 1 dígito
+        let comment_cell = &buffer[(gutter_width as u16, 0)]; // a primeira "/"
+        assert_eq!(comment_cell.fg, Color::Rgb(0x7A, 0x82, 0x8E));
+        assert!(
+            comment_cell.modifier.contains(Modifier::ITALIC),
+            "comentário deveria ser itálico"
+        );
+
+        let plain_cell = &buffer[(gutter_width as u16, 1)]; // o "x" solto
+        assert_eq!(plain_cell.fg, Color::Rgb(0xC9, 0xCD, 0xD2));
+        assert!(!plain_cell.modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn syntax_false_desliga_o_destaque_mas_mantem_a_cor_normal_do_texto() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "// nota\n").unwrap();
+
+        let mut app = App::with_layout(Document::open(&path).expect("abrir a.rs"), Layout::Qwerty);
+        app.attach_config(
+            nas_config::Config {
+                syntax: false,
+                ..nas_config::Config::default()
+            },
+            None,
+            None,
+        );
+
+        let backend = TestBackend::new(30, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        let comment_cell = &buffer[(2u16, 0)];
+        assert_eq!(
+            comment_cell.fg,
+            Color::Rgb(0xC9, 0xCD, 0xD2),
+            "com syntax=false, o comentário não deveria ganhar a cor de `comment`"
+        );
+        assert!(!comment_cell.modifier.contains(Modifier::ITALIC));
+    }
+
+    /// `nas_syntax::Scope::key()` e as chaves que `nas-config` aceita
+    /// em `theme.toml` (`crate::theme::SCOPE_KEYS`, privado) precisam
+    /// combinar — um nome digitado errado de um lado faria
+    /// `Theme::style` devolver silenciosamente `Style::default()`
+    /// (nenhum destaque) em vez de um erro. Os nove escopos do tema
+    /// "console" (ADR 0010, item 3) todos têm um estilo não-padrão
+    /// declarado, então essa comparação pega a divergência.
+    #[test]
+    fn escopos_de_nas_syntax_tem_estilo_no_tema_padrao() {
+        let theme = nas_config::Theme::default();
+        for scope in [
+            nas_syntax::Scope::Comment,
+            nas_syntax::Scope::Keyword,
+            nas_syntax::Scope::String,
+            nas_syntax::Scope::Number,
+            nas_syntax::Scope::Constant,
+            nas_syntax::Scope::Type,
+            nas_syntax::Scope::Heading,
+            nas_syntax::Scope::Code,
+            nas_syntax::Scope::Link,
+        ] {
+            assert_ne!(
+                theme.style(scope.key()),
+                nas_config::Style::default(),
+                "o escopo {scope:?} não tem nenhum estilo no tema padrão — chave {:?} \
+                 incompatível entre nas-syntax e nas-config?",
+                scope.key()
             );
         }
     }
