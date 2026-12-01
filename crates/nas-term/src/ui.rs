@@ -23,11 +23,13 @@ const HINT_KEY_COLOR: Color = Color::Yellow;
 const HINT_DESTRUCTIVE_COLOR: Color = Color::Red;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    // Mantém o destaque de sintaxe do buffer ativo em sincronia com a
-    // última edição (docs/decisions/0010) antes de qualquer outra
-    // coisa ser desenhada — `sync_highlighter` é barato (só reage se
-    // houver uma mudança pendente de verdade).
-    app.sync_highlighter();
+    // Mantém o destaque de sintaxe de todo buffer em sincronia com
+    // as últimas edições (docs/decisions/0010) antes de qualquer
+    // outra coisa ser desenhada — não só o ativo (revisão do PR #47:
+    // um buffer de fundo editado entre dois frames não pode acumular
+    // uma fila sem limite). `sync_highlighters` é barato quando não
+    // há nada pendente.
+    app.sync_highlighters();
 
     let root = frame.area();
 

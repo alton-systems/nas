@@ -62,44 +62,172 @@ pub struct Buffer {
     pub read_only: bool,
     /// Destaque de sintaxe deste buffer
     /// (docs/decisions/0010-destaque-de-sintaxe.md) — sempre
-    /// construído e mantido em sincronia a cada edição
-    /// (`App::sync_highlighter`), mesmo com a opção `syntax`
-    /// desligada: é `ui::draw_content` quem decide, a cada frame, se
-    /// chama `highlights()` ou não — reconstruir o destacador do zero
-    /// a cada vez que a opção for religada seria mais caro do que só
-    /// deixar de consultá-lo enquanto ela estiver desligada.
+    /// construído e mantido em sincronia (`Buffer::sync_highlighter`,
+    /// chamado pra **todo** buffer a cada frame, não só o ativo —
+    /// revisão do PR #47), mesmo com a opção `syntax` desligada: é
+    /// `ui::draw_content` quem decide, a cada frame, se chama
+    /// `highlights()` ou não.
     pub highlighter: nas_syntax::Highlighter,
+    /// O texto exatamente como `highlighter` o conhece — pra aplicar
+    /// a próxima [`nas_editor::TextChange`] da fila incrementalmente
+    /// (`nas_syntax::Highlighter::apply_edit` precisa do texto
+    /// completo *depois* daquela edição específica, não do texto
+    /// final depois de várias) sem reler o `Document` a cada passo —
+    /// ver `Buffer::sync_highlighter`.
+    highlighted_source: String,
+    /// A `Document::revision()` já incorporada em `highlighter` —
+    /// comparada contra a atual depois de drenar a fila, pra
+    /// confirmar que nenhuma edição se perdeu no caminho (nunca
+    /// deveria acontecer, dado `Document::take_pending_changes`, mas
+    /// uma incompatibilidade aqui é o sinal de que algo mudou o
+    /// `Document` por fora dessa fila — reparse completo em vez de
+    /// confiar numa sequência incremental que pode estar errada).
+    highlighter_revision: u64,
 }
 
 impl Buffer {
     fn new(document: Document) -> Self {
-        let highlighter = highlighter_for(&document);
+        let (highlighter, highlighted_source, highlighter_revision) = highlighter_for(&document);
         Self {
             document,
             scroll_top: 0,
             scroll_left: 0,
             read_only: false,
             highlighter,
+            highlighted_source,
+            highlighter_revision,
         }
     }
 
     fn new_read_only(document: Document) -> Self {
-        let highlighter = highlighter_for(&document);
+        let (highlighter, highlighted_source, highlighter_revision) = highlighter_for(&document);
         Self {
             document,
             scroll_top: 0,
             scroll_left: 0,
             read_only: true,
             highlighter,
+            highlighted_source,
+            highlighter_revision,
         }
+    }
+
+    /// Drena as edições pendentes do `Document` deste buffer (em
+    /// ordem) e atualiza `highlighter` — chamado pra **todo** buffer
+    /// a cada frame (`App::sync_highlighters`), não só o ativo: um
+    /// buffer de fundo pode receber mais de uma edição (ex.: duas
+    /// `replace_all` ao rejeitar dois trechos de uma revisão) antes
+    /// do próximo desenho, e perder a mais antiga desincronizaria a
+    /// árvore do texto (cores erradas até a próxima edição daquela
+    /// região — bug relatado na revisão do PR #47).
+    ///
+    /// Até [`MAX_INCREMENTAL_BATCH`] edições, cada uma vira um
+    /// `nas_syntax::Edit` aplicado em sequência sobre
+    /// `highlighted_source` (que avança junto, uma emenda por vez —
+    /// ver `splice_text`); a verificação de revisão agüenta uma fila
+    /// maior ou uma incompatibilidade fazendo um reparse completo em
+    /// vez de uma sequência incremental.
+    fn sync_highlighter(&mut self) {
+        let changes = self.document.take_pending_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let current_revision = self.document.revision();
+        let expected_revision = self.highlighter_revision + changes.len() as u64;
+
+        if changes.len() > MAX_INCREMENTAL_BATCH || expected_revision != current_revision {
+            let source = self.document.full_text();
+            self.highlighter = nas_syntax::Highlighter::new(self.document.path(), true, &source);
+            self.highlighted_source = source;
+            self.highlighter_revision = current_revision;
+            return;
+        }
+
+        for change in &changes {
+            let start_byte = char_to_byte_in(&self.highlighted_source, change.from) as u32;
+            let start_point = point_at_char_in(&self.highlighted_source, change.from);
+            let new_source = splice_text(
+                &self.highlighted_source,
+                change.from,
+                change.to,
+                &change.inserted,
+            );
+            let edit = nas_syntax::Edit {
+                start_byte,
+                start_point,
+                removed: &change.removed,
+                inserted: &change.inserted,
+            };
+            self.highlighter.apply_edit(&edit, &new_source);
+            self.highlighted_source = new_source;
+        }
+        self.highlighter_revision = current_revision;
     }
 }
 
+/// Acima deste tanto de edições enfileiradas num só frame, trocar
+/// por um reparse completo é mais simples (e provavelmente mais
+/// barato) que emendar uma por uma — ver `Buffer::sync_highlighter`.
+/// Na prática, isto só dispara pra um buffer de fundo que recebeu
+/// uma rajada de edições (ex.: rejeitar muitos trechos de revisão de
+/// uma vez); o caminho comum (digitar no buffer ativo) é sempre uma
+/// edição por frame.
+const MAX_INCREMENTAL_BATCH: usize = 64;
+
 /// Constrói o destacador inicial de um documento recém-aberto — ver
 /// `Buffer::highlighter`. Sempre `enabled: true`: a opção `syntax`
-/// (nas-config) é decidida na hora de desenhar, não aqui.
-fn highlighter_for(document: &Document) -> nas_syntax::Highlighter {
-    nas_syntax::Highlighter::new(document.path(), true, &document.full_text())
+/// (nas-config) é decidida na hora de desenhar, não aqui. Devolve
+/// também o texto que o destacador acabou de analisar e a revisão
+/// correspondente do documento (0, pra um documento recém-aberto,
+/// sem edição nenhuma ainda) — `Buffer::new`/`new_read_only` guardam
+/// os dois junto com o `Highlighter`.
+fn highlighter_for(document: &Document) -> (nas_syntax::Highlighter, String, u64) {
+    let source = document.full_text();
+    let highlighter = nas_syntax::Highlighter::new(document.path(), true, &source);
+    (highlighter, source, document.revision())
+}
+
+/// O deslocamento em bytes do caractere `idx` dentro de `text` — como
+/// `nas_editor::Document::char_to_byte`, mas sobre uma `&str` comum:
+/// `Buffer::sync_highlighter` trabalha sobre `highlighted_source`
+/// (uma cópia independente, que pode estar numa revisão diferente da
+/// do `Document` enquanto a fila não é totalmente drenada), nunca
+/// sobre o rope do documento diretamente.
+fn char_to_byte_in(text: &str, idx: usize) -> usize {
+    text.char_indices()
+        .nth(idx)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+/// Linha e coluna (em bytes) de `idx` (em caracteres) dentro de
+/// `text` — o `start_point` que um `nas_syntax::Edit` precisa,
+/// calculado sobre `highlighted_source` pelo mesmo motivo de
+/// `char_to_byte_in`.
+fn point_at_char_in(text: &str, idx: usize) -> (u32, u32) {
+    let byte = char_to_byte_in(text, idx);
+    let prefix = &text[..byte];
+    let row = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let col = match prefix.rfind('\n') {
+        Some(newline_byte) => (byte - newline_byte - 1) as u32,
+        None => byte as u32,
+    };
+    (row, col)
+}
+
+/// Substitui, em `text`, a região entre os caracteres `from_char` e
+/// `to_char` por `inserted` — a mesma emenda que um
+/// `nas_editor::TextChange` descreve, só que sobre uma `&str` comum
+/// (`Buffer::sync_highlighter`, que não tem acesso ao rope do
+/// documento) em vez do rope de `nas_editor::Document`.
+fn splice_text(text: &str, from_char: usize, to_char: usize, inserted: &str) -> String {
+    let from_byte = char_to_byte_in(text, from_char);
+    let to_byte = char_to_byte_in(text, to_char);
+    let mut spliced = String::with_capacity(text.len() - (to_byte - from_byte) + inserted.len());
+    spliced.push_str(&text[..from_byte]);
+    spliced.push_str(inserted);
+    spliced.push_str(&text[to_byte..]);
+    spliced
 }
 
 /// O que uma linha de entrada está pedindo.
@@ -510,38 +638,27 @@ impl App {
 
     /// Destacador de sintaxe do buffer ativo (docs/decisions/0010) —
     /// `ui::draw_content` lê daqui a cada frame; nunca sabe de
-    /// `Document::take_pending_change` (ver `sync_highlighter`).
+    /// `Document::take_pending_changes` (ver `sync_highlighters`).
     pub fn highlighter(&self) -> &nas_syntax::Highlighter {
         &self.buffers[self.active].highlighter
     }
 
-    /// Alimenta o destacador do buffer ativo com a última edição
-    /// confirmada, se houver uma — chamado uma vez por frame
-    /// (`ui::draw`, antes de qualquer coisa ser desenhada), nunca a
-    /// cada tecla direto: nem toda tecla chega a desenhar
-    /// (overlay/paleta/prompt ativos engolem algumas), e só a edição
-    /// que de fato chega à tela precisa manter a árvore incremental
-    /// atualizada.
-    pub fn sync_highlighter(&mut self) {
-        let buffer = &mut self.buffers[self.active];
-        let Some(change) = buffer.document.take_pending_change() else {
-            return;
-        };
-        // O prefixo até `change.from` é idêntico antes e depois da
-        // edição (é onde ela começa) — por isso dá pra calcular
-        // ponto/byte no rope *depois* da mudança (o único que ainda
-        // existe) e valer pra antes também.
-        let start_byte = buffer.document.char_to_byte(change.from) as u32;
-        let line = buffer.document.char_to_line(change.from) as u32;
-        let line_byte = buffer.document.line_to_byte(line as usize) as u32;
-        let edit = nas_syntax::Edit {
-            start_byte,
-            start_point: (line, start_byte - line_byte),
-            removed: &change.removed,
-            inserted: &change.inserted,
-        };
-        let new_source = buffer.document.full_text();
-        buffer.highlighter.apply_edit(&edit, &new_source);
+    /// Drena as edições pendentes de **todo** buffer, não só o ativo
+    /// — chamado uma vez por frame (`ui::draw`, antes de qualquer
+    /// coisa ser desenhada). Um buffer que não é o ativo também pode
+    /// ter sido editado (ex.: rejeitar um trecho da revisão chama
+    /// `replace_all` no buffer do arquivo, que pode não ser o que
+    /// está na tela) — sincronizar só o ativo deixaria a fila daquele
+    /// outro buffer crescer indefinidamente, e cada `TextChange` nela
+    /// guarda o texto removido/inserido daquele instante, não um
+    /// resumo que sobreviveria a crescer sem limite (revisão do PR
+    /// #47). Cada `Buffer::sync_highlighter` decide, por conta
+    /// própria, se aplica a fila incrementalmente ou refaz o parse
+    /// do zero.
+    pub fn sync_highlighters(&mut self) {
+        for buffer in &mut self.buffers {
+            buffer.sync_highlighter();
+        }
     }
 
     pub fn scroll_top(&self) -> usize {
@@ -6216,10 +6333,10 @@ mod tests {
         let before = app.document().full_text();
         let digit = before.find('1').expect("o '1' inicial");
         app.document_mut().replace_region(digit, digit + 1, "42");
-        // `App::sync_highlighter` normalmente roda dentro de `ui::draw`
+        // `App::sync_highlighters` normalmente roda dentro de `ui::draw`
         // (uma vez por frame) — chamado direto aqui porque este teste
         // não desenha tela nenhuma.
-        app.sync_highlighter();
+        app.sync_highlighters();
 
         let after = app.document().full_text();
         let forty_two = after.find("42").expect("o '42' depois da edição") as u32;
@@ -6230,6 +6347,106 @@ mod tests {
                 .any(|h| h.start_byte == forty_two && h.scope == nas_syntax::Scope::Number),
             "destaque deveria acompanhar a edição sem reabrir o arquivo: {spans:?}"
         );
+    }
+
+    #[test]
+    fn buffer_de_fundo_com_varias_edicoes_sem_sync_fica_com_o_mesmo_destaque_de_um_parse_do_zero() {
+        // Revisão do PR #47: `Document` guardava só a última edição
+        // pendente (`Option`) e `App` só sincronizava o buffer ativo
+        // — duas edições num buffer de fundo (ex.: rejeitar dois
+        // trechos de revisão de um arquivo que não está na tela)
+        // antes do próximo frame perdiam a primeira, e a árvore do
+        // destaque ficava com cores de uma versão de texto que já
+        // não existia mais.
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("fundo.rs");
+        fs::write(&path, "fn main() { let x = 1; let y = 2; }\n").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.buffers
+            .push(Buffer::new(Document::open(&path).expect("abrir fundo.rs")));
+        let bg = app.buffers.len() - 1;
+        assert_ne!(app.active, bg, "o buffer de fundo não pode ser o ativo");
+
+        // Duas edições seguidas, sem nenhuma sincronização entre elas.
+        {
+            let doc = &mut app.buffers[bg].document;
+            let one = doc.full_text().find('1').unwrap();
+            doc.replace_region(one, one + 1, "100");
+        }
+        {
+            let doc = &mut app.buffers[bg].document;
+            let two = doc.full_text().find('2').unwrap();
+            doc.replace_region(two, two + 1, "200");
+        }
+
+        app.sync_highlighters();
+
+        let final_text = app.buffers[bg].document.full_text();
+        let incremental = app.buffers[bg]
+            .highlighter
+            .highlights(&final_text, 0..final_text.len() as u32);
+        let fresh = nas_syntax::Highlighter::new(Some(path.as_path()), true, &final_text)
+            .highlights(&final_text, 0..final_text.len() as u32);
+
+        assert_eq!(
+            incremental, fresh,
+            "destaque incremental de um buffer de fundo com várias edições \
+             pendentes deveria ser idêntico a um parse do zero sobre o texto final"
+        );
+    }
+
+    #[test]
+    fn fila_maior_que_o_limite_cai_pro_reparse_completo_e_bate_com_o_parse_do_zero() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("fundo.rs");
+        fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut buffer = Buffer::new(Document::open(&path).expect("abrir fundo.rs"));
+        // Mais edições que `MAX_INCREMENTAL_BATCH` sem nenhum sync no
+        // meio — `sync_highlighter` deveria desistir da sequência
+        // incremental e reanalisar o arquivo inteiro.
+        for _ in 0..=MAX_INCREMENTAL_BATCH {
+            buffer.document.insert_char('x');
+        }
+
+        buffer.sync_highlighter();
+
+        let final_text = buffer.document.full_text();
+        let incremental = buffer
+            .highlighter
+            .highlights(&final_text, 0..final_text.len() as u32);
+        let fresh = nas_syntax::Highlighter::new(Some(path.as_path()), true, &final_text)
+            .highlights(&final_text, 0..final_text.len() as u32);
+        assert_eq!(incremental, fresh);
+    }
+
+    #[test]
+    fn revisao_incompativel_cai_pro_reparse_completo_em_vez_de_aplicar_uma_emenda_errada() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("fundo.rs");
+        fs::write(&path, "fn main() { let x = 1; }\n").unwrap();
+
+        let mut buffer = Buffer::new(Document::open(&path).expect("abrir fundo.rs"));
+        buffer.document.insert_char('_');
+        // Força a rede de segurança da revisão: nunca deveria
+        // acontecer no código normal (`highlighter_revision` só anda
+        // junto com o que `sync_highlighter` já drenou), mas se algo
+        // deixasse o destacador "adiantado" ou "atrasado" por engano,
+        // aplicar a próxima emenda sobre `highlighted_source` como se
+        // nada tivesse mudado produziria uma árvore errada — o
+        // reparse completo é o que deveria disparar em vez disso.
+        buffer.highlighter_revision = 99;
+
+        buffer.sync_highlighter();
+
+        let final_text = buffer.document.full_text();
+        let incremental = buffer
+            .highlighter
+            .highlights(&final_text, 0..final_text.len() as u32);
+        let fresh = nas_syntax::Highlighter::new(Some(path.as_path()), true, &final_text)
+            .highlights(&final_text, 0..final_text.len() as u32);
+        assert_eq!(incremental, fresh);
     }
 
     #[test]
