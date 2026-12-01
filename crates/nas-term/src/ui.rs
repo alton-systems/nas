@@ -11,6 +11,7 @@ use ratatui::widgets::Paragraph;
 use nas_keys::{CatalogEntry, Key, ModalState, PendingHint};
 
 use crate::app::{App, Overlay, PromptKind, ReviewPicker, buffer_name, format_author};
+use crate::file_selector::FileSelector;
 use crate::palette::Palette;
 
 /// Cor das letras das opções numa dica which-key — provisória, até
@@ -40,6 +41,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     if let Some(palette) = &app.palette {
         draw_palette(frame, root, palette);
+        return;
+    }
+
+    if let Some(selector) = &app.file_selector {
+        draw_file_selector(frame, root, selector);
         return;
     }
 
@@ -196,6 +202,64 @@ fn draw_palette(frame: &mut Frame, area: Rect, palette: &Palette) {
     frame.render_widget(Paragraph::new(lines), area);
 
     let cursor_x = area.x + (PALETTE_PROMPT.chars().count() + palette.query.chars().count()) as u16;
+    frame.set_cursor_position((cursor_x.min(area.x + area.width.saturating_sub(1)), area.y));
+}
+
+/// O rótulo do seletor de arquivos — mesmo papel de `PALETTE_PROMPT`.
+const FILE_SELECTOR_PROMPT: &str = "Abrir arquivo  »  ";
+
+/// O seletor de arquivos (`Ctrl+o`, docs/keys.md §5.7) ocupa a tela
+/// inteira, sem mexer no buffer — mesma estrutura de `draw_palette`
+/// (título com a busca, lista rolável com a seleção em destaque), só
+/// que sobre caminhos em vez de `CatalogEntry`. Enquanto a varredura
+/// ainda está rodando (`FileSelector::is_scanning`), a lista mesmo
+/// vazia não é "nenhum arquivo encontrado" — é "procurando".
+fn draw_file_selector(frame: &mut Frame, area: Rect, selector: &FileSelector) {
+    let mut lines = vec![Line::from(Span::styled(
+        format!("{FILE_SELECTOR_PROMPT}{}", selector.query),
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
+
+    let entries: Vec<&std::path::Path> = selector.visible_entries().collect();
+    if entries.is_empty() {
+        let message = if selector.is_scanning() {
+            "procurando…"
+        } else {
+            "nenhum arquivo encontrado"
+        };
+        lines.push(Line::from(Span::styled(
+            message,
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    } else {
+        // Mesma rolagem mínima de `draw_palette` — mantém
+        // `selector.selected` sempre à vista.
+        let available_rows = (area.height as usize).saturating_sub(1).max(1);
+        let start = if entries.len() <= available_rows {
+            0
+        } else {
+            selector
+                .selected
+                .saturating_sub(available_rows - 1)
+                .min(entries.len() - available_rows)
+        };
+        let end = (start + available_rows).min(entries.len());
+        let visible = &entries[start..end];
+
+        for (offset, path) in visible.iter().enumerate() {
+            let selected = start + offset == selector.selected;
+            let mut style = Style::default();
+            if selected {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            lines.push(Line::from(Span::styled(path.display().to_string(), style)));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+
+    let cursor_x =
+        area.x + (FILE_SELECTOR_PROMPT.chars().count() + selector.query.chars().count()) as u16;
     frame.set_cursor_position((cursor_x.min(area.x + area.width.saturating_sub(1)), area.y));
 }
 
@@ -781,7 +845,6 @@ fn place_prompt_cursor(frame: &mut Frame, echo_area: Rect, app: &App) {
 /// digitar.
 fn prompt_label(app: &App, kind: PromptKind) -> String {
     match kind {
-        PromptKind::OpenFile => "Abrir arquivo".to_string(),
         PromptKind::Search => "Buscar".to_string(),
         PromptKind::GotoLine => "Ir para linha".to_string(),
         PromptKind::SwitchBuffer => {
@@ -1609,6 +1672,51 @@ mod tests {
         let mut app = App::with_layout(Document::empty(), Layout::QwertyAbnt);
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
         for c in "proximo caractere".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+
+        let rendered = render_to_string(&mut app, 50, 6);
+        insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn tela_com_seletor_de_arquivos_procurando() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        // Sem nenhum buffer aberto, nenhum recente e a varredura
+        // ainda não entregou nada (acabou de começar numa thread
+        // separada) — "procurando…" é o único estado determinístico
+        // de desenhar logo depois de `Ctrl+o`, sem esperar o disco.
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+
+        let rendered = render_to_string(&mut app, 50, 6);
+        insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn tela_com_seletor_de_arquivos_com_busca() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        std::fs::write(dir.path().join("widget.rs"), "").unwrap();
+        std::fs::write(dir.path().join("outro.rs"), "").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.attach_project(
+            nas_history::ProjectId::discover(dir.path()).expect("descobrir projeto"),
+            tempfile::tempdir().unwrap().keep(),
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.file_selector_is_scanning() {
+            app.poll_file_selector();
+            assert!(Instant::now() < deadline, "varredura não terminou a tempo");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for c in "widget".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
 

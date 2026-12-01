@@ -1,6 +1,7 @@
 //! Binário do nas: interface ratatui/crossterm e loop de eventos.
 
 mod app;
+mod file_selector;
 mod history_cli;
 mod hook;
 mod hooks_install;
@@ -44,6 +45,14 @@ type Backend = CrosstermBackend<io::Stdout>;
 /// momentos (trocar de buffer, salvar, foco) continuam cobrindo esse
 /// caso.
 const EXTERNAL_CHANGE_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Timeout do `poll` enquanto o seletor de arquivos está varrendo o
+/// projeto (`App::file_selector_is_scanning`) — bem mais curto que
+/// `EXTERNAL_CHANGE_CHECK_INTERVAL`, pra que os resultados da
+/// varredura (`App::poll_file_selector`) entrem na tela aos poucos,
+/// mesmo sem o usuário apertar nenhuma tecla, em vez de só aparecerem
+/// de uma vez quando a próxima tecla for apertada.
+const FILE_SELECTOR_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
@@ -378,8 +387,17 @@ async fn run(terminal: &mut Terminal<Backend>, app: &mut App) -> io::Result<()> 
         // `poll` com um timeout em vez de `read` bloqueando sem fim:
         // quando ele retorna `false` (nenhum evento chegou dentro do
         // intervalo), é a vez da checagem leve de mudança externa —
-        // ver `EXTERNAL_CHANGE_CHECK_INTERVAL`.
-        if !event::poll(EXTERNAL_CHANGE_CHECK_INTERVAL)? {
+        // ver `EXTERNAL_CHANGE_CHECK_INTERVAL`. Com o seletor de
+        // arquivos varrendo, o timeout encurta pra
+        // `FILE_SELECTOR_POLL_INTERVAL`, só pra não deixar a lista
+        // dele parada na tela enquanto o usuário não aperta nada.
+        let poll_timeout = if app.file_selector_is_scanning() {
+            FILE_SELECTOR_POLL_INTERVAL
+        } else {
+            EXTERNAL_CHANGE_CHECK_INTERVAL
+        };
+        if !event::poll(poll_timeout)? {
+            app.poll_file_selector();
             app.check_external_changes();
             app.check_review_live_update();
         } else {
@@ -393,6 +411,7 @@ async fn run(terminal: &mut Terminal<Backend>, app: &mut App) -> io::Result<()> 
                 Event::FocusGained => app.handle_focus_gained(),
                 _ => {}
             }
+            app.poll_file_selector();
         }
 
         if let Some(text) = app.pending_clipboard_write.take() {

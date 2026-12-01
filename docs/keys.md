@@ -260,7 +260,7 @@ unidade `w`/`W` (§5.1).
 |---|---|
 | `Ctrl+s` | salvar |
 | `Ctrl+q` | sair do editor (pergunta se houver alterações não salvas, em qualquer buffer) |
-| `Ctrl+o` | abrir arquivo (num buffer novo, ou troca pro já aberto) |
+| `Ctrl+o` | seletor de arquivos: abre num buffer novo, ou troca pro já aberto |
 | `Ctrl+b` | trocar de buffer |
 | `Ctrl+k` | fechar o buffer atual (pergunta se tiver alterações não salvas; fechar o único buffer aberto deixa um vazio no lugar) |
 | `Ctrl+r` | recarregar o buffer atual a partir do disco (pergunta se tiver alterações não salvas) |
@@ -269,6 +269,25 @@ unidade `w`/`W` (§5.1).
 `o` e `b` não são mais comandos do Visual — viraram `Ctrl+o` e
 `Ctrl+b`, porque abrir arquivo e trocar de buffer são o editor agindo
 como *programa*, não uma edição de texto.
+
+**`Ctrl+o` — seletor de arquivos.** Em vez de um prompt de caminho,
+abre uma sobreposição de tela inteira com a lista de arquivos do
+projeto (mesma interação da paleta de comandos, §5.9: `↑`/`↓` movem a
+seleção dando a volta nas duas pontas, `Enter` abre o item
+selecionado, `Esc` cancela, qualquer caractere normal entra na busca
+aproximada). A busca vale pelo nome do arquivo e pelo caminho inteiro,
+com o nome pesando mais — um arquivo cujo nome bate melhor fica acima
+de outro que só bate em algum componente do diretório. Com a busca
+vazia, a lista mostra primeiro os buffers já abertos, depois os
+arquivos abertos recentemente (lista persistida por projeto), e só
+depois o resto — que vai sendo preenchido por uma varredura do disco
+rodando numa thread separada (respeita `.gitignore`, sempre ignora
+`.git/` e `target/`), entregue aos poucos conforme é encontrada, pra
+nunca travar a tela mesmo num repositório grande. Se o texto digitado
+parecer um caminho (começa com `~`, ou tem uma `/` em algum lugar) e
+não bater em nenhum arquivo da lista, `Enter` abre ou cria esse
+caminho direto, como um `Ctrl+o` de digitar o caminho à mão sempre
+fez.
 
 `Ctrl+r` também resolve uma mudança externa detectada (o arquivo
 mudou no disco desde a última leitura/escrita do nas — `git
