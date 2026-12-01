@@ -78,4 +78,8 @@ padrão do próprio nas-keys. Layouts disponíveis: `qwerty`, `qwerty-abnt`.
 
 ## Licença
 
-MPL-2.0. Veja `LICENSE`.
+GPL-3.0-or-later (veja `LICENSE`) — dependências permissivas (MIT,
+Apache-2.0, BSD, MPL-2.0) são compatíveis; qualquer pacote que rode
+dentro do processo do nas precisa ser GPL-compatível (ver
+[`docs/decisions/0012-licenca-gpl.md`](docs/decisions/0012-licenca-gpl.md)
+e [`CONTRIBUTING.md`](CONTRIBUTING.md) para contribuir).
