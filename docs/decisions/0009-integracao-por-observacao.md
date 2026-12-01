@@ -179,19 +179,24 @@ escrever esta ADR:
   hook, `session_id` e `cwd`.
 - **`PreToolUse`** — dispara **antes** de uma chamada de ferramenta
   executar; mesmo filtro por `matcher` de nome de ferramenta; o JSON
-  inclui `session_id`, `tool_name` e `tool_input.file_path` — o
-  conteúdo ainda não foi tocado, então não há `tool_response` ainda,
-  mas o caminho já é conhecido.
+  inclui `session_id`, `tool_name`, `tool_input.file_path` e
+  `tool_use_id` — o conteúdo ainda não foi tocado, então não há
+  `tool_response` ainda, mas o caminho e o identificador da chamada
+  já são conhecidos.
 - **`PostToolUse`** — dispara depois de uma chamada de ferramenta
   bem-sucedida; pode ser filtrado por `matcher` pro nome da
   ferramenta (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`); o JSON
-  inclui `session_id`, `tool_name` e, pra essas quatro ferramentas,
-  `tool_input.file_path` identificando o arquivo tocado.
+  inclui `session_id`, `tool_name`, `tool_input.file_path` pra essas
+  quatro ferramentas, e **o mesmo `tool_use_id`** da chamada de
+  `PreToolUse` correspondente.
 
 (O esquema completo de `tool_input`/`tool_response` não está
-documentado em detalhe por ferramenta — `file_path` é o único campo
-de que este desenho depende, e esse está confirmado pros dois
-eventos de ferramenta.)
+documentado em detalhe por ferramenta — `file_path` e `tool_use_id`
+são os dois campos de que este desenho depende, e os dois estão
+confirmados pros dois eventos de ferramenta: `tool_use_id` identifica
+de forma única cada chamada de ferramenta dentro da sessão e é o
+mesmo nos dois disparos que bracketam a mesma chamada — é a chave de
+casamento primária do par pre/post, abaixo.)
 
 **Um comando novo, sem daemon.** `nas hook <evento>` lê o JSON do
 stdin e grava no histórico do projeto (`~/.local/state/nas/history/
@@ -223,50 +228,94 @@ histórico, grava, e termina.
   conteúdo em `objects/` (o mesmo armazenamento endereçado por
   conteúdo que os checkpoints já usam, ADR 0005 §5 — dedup
   automático, nenhuma estrutura nova), referenciado por um registro
-  leve por `(session, file)`. **Se esse conteúdo já difere do último
-  estado conhecido** daquele arquivo (o checkpoint de sessão, na
-  primeira vez; o conteúdo capturado pelo `post-tool-use` anterior,
-  depois) — alguém ou algo mudou o arquivo sem passar por um hook
-  desde a última vez que o nas soube do seu estado —, essa diferença
-  é registrada no journal **primeiro**, antes de qualquer coisa: como
-  `Author::User` se o próprio histórico já tiver uma entrada de
-  `User` pendente pra esse exato conteúdo (o usuário digitou no
-  `nas-term`, que já journalou por conta própria, e esta checagem só
-  está vendo o reflexo disso no disco), ou como `Author::External`
-  (desconhecida, §4) no caso geral. **Esse conteúdo nunca é atribuído
-  ao agente** — é, por definição, o que já estava lá antes dele agir.
+  pendente **chaveado pelo `tool_use_id`** desta chamada — é a chave
+  de casamento primária com o `post-tool-use` correspondente, porque
+  os dois eventos compartilham o mesmo `tool_use_id` (confirmado
+  contra a documentação oficial antes de escrever esta ADR). **Se**,
+  por algum motivo, uma implementação de observação não tiver esse
+  campo disponível (outro agente, bullet "Outros agentes" mais abaixo
+  nesta mesma seção), a alternativa é casar por `(session, file)` —
+  com uma ressalva: se um
+  segundo `pre-tool-use` chegar pro mesmo `(session, file)` antes do
+  `post-tool-use` do primeiro resolver (duas chamadas de ferramenta
+  sobrepostas no mesmo arquivo — ex. um lote de chamadas em
+  paralelo), o registro pendente anterior fica sem par possível (não
+  há como saber, só pelo arquivo, qual `post` pertence a qual `pre`)
+  — ele é descartado, e quando o `post-tool-use` correspondente
+  chegar, não encontra par e cai para desconhecida, pelo mesmo caminho
+  do parágrafo abaixo. `tool_use_id`, sendo único por chamada, não tem
+  esse problema — é por isso que é a chave preferida sempre que o
+  agente a fornecer.
+
+  **Se esse conteúdo já difere do último estado conhecido** daquele
+  arquivo (o checkpoint de sessão, na primeira vez; o conteúdo
+  capturado pelo `post-tool-use` anterior, depois) — alguém ou algo
+  mudou o arquivo sem passar por um hook desde a última vez que o nas
+  soube do seu estado —, essa diferença é registrada no journal
+  **primeiro**, antes de qualquer coisa: como `Author::User` se o
+  próprio histórico já tiver uma entrada de `User` pendente pra esse
+  exato conteúdo (o usuário digitou no `nas-term`, que já journalou
+  por conta própria, e esta checagem só está vendo o reflexo disso no
+  disco), ou como `Author::External` (desconhecida, §4) no caso
+  geral. **Esse conteúdo nunca é atribuído ao agente** — é, por
+  definição, o que já estava lá antes dele agir.
 - **Depois de cada edição pelas ferramentas de arquivo** (`nas hook
   post-tool-use`, mesmo matcher): lê o conteúdo atual do arquivo e
-  busca o registro deixado pelo `pre-tool-use` que acabou de rodar
-  pra esse mesmo `(session, file)`. **Se o par existe** — o `pre` mais
-  recente bracketa exatamente esta chamada —, a diferença entre o
-  conteúdo de antes (do `pre`) e o de agora é do agente: grava no
-  journal como `Author::Ai {agent: "claude-code", session}`, evidência
-  **confirmada** (§4) — tem hook com `session_id` **e** o conteúdo
-  bracketado confere com a edição informada, as duas condições que a
-  §4 exige. Em seguida chama `nas_history::record_last_save` com o
-  hash do conteúdo novo e esse autor — **o mecanismo da issue #28**,
-  hoje chamado de dentro de `nas --mcp`
-  (`Workspace::record_last_save`, `nas-commands::context`), aqui
-  chamado do lado de fora, a partir do hook; o efeito é o mesmo: um
-  `nas-term` eventualmente aberto no mesmo arquivo confere
-  `get_last_save` antes de journalar como `External` — bate o hash,
-  já foi registrada por este hook, não duplica a autoria.
+  busca o registro pendente deixado pelo `pre-tool-use` do mesmo
+  `tool_use_id` (ou `(session, file)`, no caminho alternativo acima).
+  **Se o par existe** — o `pre` daquela chamada exata bracketa esta
+  chamada —, a diferença entre o conteúdo de antes (do `pre`) e o de
+  agora é do agente: grava no journal como `Author::Ai {agent:
+  "claude-code", session}`, evidência **confirmada** (§4) — tem hook
+  com `session_id` **e** o conteúdo bracketado confere com a edição
+  informada, as duas condições que a §4 exige. Em seguida chama
+  `nas_history::record_last_save` com o hash do conteúdo novo e esse
+  autor — **o mecanismo da issue #28**, hoje chamado de dentro de
+  `nas --mcp` (`Workspace::record_last_save`,
+  `nas-commands::context`), aqui chamado do lado de fora, a partir do
+  hook; o efeito é o mesmo: um `nas-term` eventualmente aberto no
+  mesmo arquivo confere `get_last_save` antes de journalar como
+  `External` — bate o hash, já foi registrada por este hook, não
+  duplica a autoria.
 
-  **Se o par não existe** — só o `post-tool-use` disparou pra esta
-  chamada (ex.: `pre-tool-use` não estava instalado ainda, falhou, ou
-  o processo caiu entre os dois) —, não há conteúdo fresco de "antes"
-  pra bracketar a edição com prova: a diferença contra o último
-  estado conhecido (que pode já estar velho) **cai para desconhecida**
-  — grava como `Author::External`, nunca como `Author::Ai` sem essa
-  prova, mesmo sabendo que uma ferramenta do agente rodou. É por isso
-  que `nas hooks install` (abaixo) sempre instala os dois juntos,
-  nunca um sem o outro — instalar só o `post-tool-use` degrada toda
-  edição pra "desconhecida" silenciosamente, o que anularia o ponto
-  desta seção. De qualquer forma, `record_last_save` ainda é chamado
-  nesse caminho (com o autor que foi de fato gravado, `External`) —
-  a issue #28 continua prevenindo duplicação no `nas-term`
-  independente do nível de certeza.
+  **Se o par não existe** — só o `post-tool-use` disparou pra este
+  `tool_use_id` (ex.: `pre-tool-use` não estava instalado ainda,
+  falhou, estourou o limite de tempo da trava, ou o processo caiu
+  entre os dois — ver "falhar aberto e rápido", abaixo) —, não há
+  conteúdo fresco de "antes" pra bracketar a edição com prova: a
+  diferença contra o último estado conhecido (que pode já estar
+  velho) **cai para desconhecida** — grava como `Author::External`,
+  nunca como `Author::Ai` sem essa prova, mesmo sabendo que uma
+  ferramenta do agente rodou. É por isso que `nas hooks install`
+  (abaixo) sempre instala os dois juntos, nunca um sem o outro —
+  instalar só o `post-tool-use` degrada toda edição pra "desconhecida"
+  silenciosamente, o que anularia o ponto desta seção. De qualquer
+  forma, `record_last_save` ainda é chamado nesse caminho (com o
+  autor que foi de fato gravado, `External`) — a issue #28 continua
+  prevenindo duplicação no `nas-term` independente do nível de
+  certeza.
+- **Falhar aberto e rápido.** `nas hook` **sempre termina com código
+  de saída 0**, mesmo quando algo dá errado por dentro (trava não
+  conseguida, JSON malformado, histórico corrompido, o que for) —
+  nunca 2 (bloqueia a ferramenta no Claude Code, `PreToolUse`) nem
+  qualquer outro código que uma configuração de `onFailure: "block"`
+  pudesse travar: o nas nunca pode ser o motivo de o agente não
+  conseguir editar um arquivo. Erros vão só pro log de arquivo que
+  `nas-term`/`nas --mcp` já usam (`tracing`, nunca pra tela — CLAUDE.md
+  — e nunca pro stdout do hook, que o Claude Code poderia interpretar
+  como saída estruturada). A espera pela trava entre processos
+  (`HistoryLock`) tem um **limite curto**: estourou, desiste, loga, e
+  a mudança cai para desconhecida no próximo evento que a resolver
+  (`post-tool-use` sem par, acima, ou a próxima detecção de mudança
+  externa) — o mesmo caminho que esta ADR já descreve pra qualquer
+  par incompleto, sem precisar de um caso novo. **Meta de tempo por
+  chamada: dezenas de milissegundos** (ponto de partida razoável, não
+  medição — ADR 0005 §5 já usa o mesmo tipo de constante provisória) —
+  e vale registrar que, diferente de `checkpoint_create` ou qualquer
+  comando do `nas-mcp` (chamados só quando o agente decide usar o
+  nas), `nas hook pre-tool-use`/`post-tool-use` roda em **toda**
+  edição de arquivo da sessão, usada ou não a ferramenta — por isso
+  precisa ser rápido por padrão, não só no caso feliz.
 - **Edições pelo shell continuam sem hook** (nenhum evento do Claude
   Code dispara quando ele roda `sed`, `cat >`, ou qualquer edição via
   `Bash`) — continuam detectadas pelo disco como `Author::External`.
@@ -283,17 +332,26 @@ histórico, grava, e termina.
   histórico do nas. Pela classificação de risco da ADR 0006 §5, isso
   é `WriteHistory`: roda direto, sem pedir aprovação, do mesmo jeito
   que `checkpoint_create` já faz hoje.
-- **Instalação**: `nas hooks install` calcula o bloco que seria
-  acrescentado a `.claude/settings.json` do projeto (os três eventos
-  acima, sempre os três juntos — nunca só `post-tool-use` sozinho,
-  pelo motivo descrito acima —, apontando pra `nas hook
-  session-start`/`nas hook pre-tool-use`/`nas hook post-tool-use`,
-  usando `${CLAUDE_PROJECT_DIR}` pra achar o binário), mostra o diff,
-  e só grava com confirmação explícita.
-  Nunca toca `.claude/settings.local.json` nem o `~/.claude/
-  settings.json` do usuário sem ser essa a escolha explícita (fora de
-  escopo decidir essa escolha agora — a primeira versão instala só no
-  arquivo de projeto, versionável).
+- **Instalação**: `nas hooks install` calcula o bloco com os três
+  eventos acima (sempre os três juntos — nunca só `post-tool-use`
+  sozinho, pelo motivo descrito acima), mostra o diff, e só grava com
+  confirmação explícita. **O comando gravado usa o caminho absoluto
+  do binário `nas` resolvido do `PATH` no momento da instalação** (o
+  equivalente a `which nas`), não `${CLAUDE_PROJECT_DIR}` — esse
+  caminho é específico de onde o `nas` está instalado nesta máquina,
+  não do projeto.
+
+  **Padrão: `.claude/settings.local.json`** — pessoal, fora do Git:
+  um caminho absoluto de binário é informação de máquina, não do
+  projeto, e não deveria ir pro repositório por padrão.
+  **`.claude/settings.json` do projeto (versionado) só por escolha
+  explícita** — uma flag ou pergunta separada, nunca o padrão —, com
+  um aviso antes de gravar: quem clonar o projeto sem o `nas`
+  instalado (ou com ele num caminho diferente) vai ver o hook falhar
+  — sem travar a edição, pelo "falhar aberto" acima, mas também sem
+  nenhuma observação até reinstalar os hooks na própria máquina.
+  Nenhum dos dois casos toca `~/.claude/settings.json` (fora do
+  projeto) — fora de escopo decidir essa terceira opção agora.
 - **Outros agentes** (Cursor, outra integração do Claude Code via
   ACP, etc.): sem adaptador próprio, continuam só com a detecção por
   disco (`External`), igual a hoje. Um adaptador por agente é
