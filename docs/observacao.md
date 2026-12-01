@@ -21,7 +21,10 @@ juntos, nunca um sem o outro (ver "por que os três juntos" mais
 abaixo) — em `.claude/settings.local.json` (pessoal, fora do
 Git — o padrão). O comando gravado usa o caminho absoluto do binário
 atual (`std::env::current_exe`, canonicalizado), nunca só `nas` —
-não depende do `PATH` de quem rodar o hook depois.
+não depende do `PATH` de quem rodar o hook depois. O caminho é
+escapado com aspas simples de shell, pra funcionar mesmo se tiver um
+espaço; instalações antigas (sem aspas) continuam reconhecidas, e
+`install` as atualiza pra forma com aspas.
 
 - `--shared` grava em `.claude/settings.json` (versionado) em vez do
   arquivo pessoal — só se você quiser que todo mundo que clonar o
@@ -40,9 +43,11 @@ hook, `permissions`, ou o que mais já estiver no arquivo continua lá.
 Rodar `install` de novo é idempotente (não duplica nada); se os três
 hooks já existirem apontando pra outro caminho de binário (a máquina
 mudou, ou o binário foi movido), `install` atualiza o caminho gravado
-em vez de acrescentar uma segunda entrada. Um JSON já inválido no
-arquivo nunca é tocado — o comando explica o erro e sai com código
-diferente de zero.
+em vez de acrescentar uma segunda entrada. Se o `matcher` do grupo que
+já tem a entrada do nas divergir do esperado, `install` também o
+corrige — só nesse grupo, nunca no de outra ferramenta, mesmo que
+compartilhe o mesmo evento. Um JSON já inválido no arquivo nunca é
+tocado — o comando explica o erro e sai com código diferente de zero.
 
 `nas hooks uninstall` (com as mesmas flags de escopo) remove só as
 entradas do nas, com o mesmo diff e confirmação — nunca os hooks de
@@ -55,6 +60,11 @@ outra ferramenta no mesmo arquivo, mesmo que compartilhem o mesmo
 nas, se o caminho gravado confere com o binário atual e se esse
 binário ainda existe — e quantos registros pendentes (`hook_pending/`)
 um `PreToolUse` sem `PostToolUse` ainda deixou em aberto.
+
+**O Claude Code só lê os hooks no início da sessão** — depois de rodar
+`nas hooks install` (ou `uninstall`), abra uma sessão nova para que a
+mudança valha; uma sessão já aberta continua com a configuração de
+hooks de quando começou.
 
 ## Configurando os hooks à mão (referência)
 
