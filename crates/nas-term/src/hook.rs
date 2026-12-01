@@ -33,6 +33,15 @@ const WATCHED_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 /// `nas hook`) no mesmo projeto.
 const LOCK_BUDGET: Duration = Duration::from_millis(500);
 
+/// Quanto tempo um registro em `hook_pending/` pode ficar sem o
+/// `PostToolUse` correspondente antes de ser considerado órfão e
+/// apagado em `SessionStart` (revisão do PR "observacao 1") — uma
+/// edição recusada ou negada pelo usuário no Claude Code nunca dispara
+/// `PostToolUse`, então nada além do próximo `SessionStart` limparia
+/// `hook_pending/` sem isto. Generoso o bastante pra nunca apagar um
+/// par em voo de verdade (a casa dos segundos, não dias).
+const STALE_PENDING_AFTER_SECS: u64 = 24 * 60 * 60;
+
 /// `nas hook <evento>`: ponto de entrada chamado por `main`. Lê o
 /// stdin, despacha pro subcomando certo dentro do orçamento de tempo
 /// acima e **nunca devolve erro** — qualquer falha (JSON inválido,
@@ -81,10 +90,15 @@ fn read_stdin() -> io::Result<String> {
 /// a forma mais simples de limitar o tempo total de uma chamada que
 /// pode usar várias delas em sequência é isolar a chamada inteira
 /// numa thread e **desistir de esperar por ela** (não de cancelá-la)
-/// depois do orçamento. Isto é seguro mesmo assim: `nas hook` é um
-/// processo de vida curta — se ele terminar antes dessa thread
-/// conseguir a trava, o sistema operacional a encerra junto, antes de
-/// qualquer escrita acontecer.
+/// depois do orçamento. Isto é seguro mesmo que `work` já tenha feito
+/// parte das suas escritas antes do orçamento estourar (`dispatch`
+/// chama várias operações de histórico em sequência, cada uma com sua
+/// própria trava) — não há nada "atômico" sendo protegido aqui, só um
+/// limite de tempo total: se `nas hook` termina com a thread ainda no
+/// meio da sequência, o sistema operacional a encerra junto, deixando
+/// o par pre/post-tool-use incompleto; a mudança cai pra desconhecida
+/// na próxima chamada, o mesmo desfecho de qualquer par incompleto
+/// (ADR 0009 §5) — aceitável, mas não é "nenhuma escrita aconteceu".
 fn with_time_budget<T: Send + 'static>(
     budget: Duration,
     work: impl FnOnce() -> T + Send + 'static,
@@ -123,6 +137,13 @@ struct ToolUsePayload {
 
 #[derive(Deserialize, Default)]
 struct ToolInput {
+    /// O Claude Code manda `notebook_path`, não `file_path`, no
+    /// `tool_input` de `NotebookEdit` — o mesmo campo lógico (o
+    /// arquivo que a ferramenta toca), só com outro nome (revisão do
+    /// PR "observacao 1"). Sem o alias, todo par pre/post-tool-use de
+    /// `NotebookEdit` cai silenciosamente fora (nenhum dos dois ramos
+    /// de `pre_tool_use`/`post_tool_use` encontra `file_path`).
+    #[serde(alias = "notebook_path")]
     file_path: Option<String>,
 }
 
@@ -139,6 +160,16 @@ fn session_start(input: &str) -> Result<(), String> {
     let history_dir = project
         .ensure_history_dir(&state_home)
         .map_err(|e| e.to_string())?;
+
+    // Pendentes órfãos (revisão do PR "observacao 1"): uma edição
+    // recusada ou negada nunca dispara `PostToolUse`, então só aqui —
+    // no próximo começo de sessão — alguém chega a apagá-los.
+    // Melhor esforço: nunca impede o checkpoint de sessão abaixo.
+    let _ = nas_history::purge_stale_pending(
+        &history_dir,
+        nas_history::now_unix(),
+        STALE_PENDING_AFTER_SECS,
+    );
 
     let author = Author::Ai {
         agent: AGENT.to_string(),
@@ -278,22 +309,14 @@ fn record_external_drift(history_dir: &Path, file: &str, current_text: &str) -> 
         return Ok(()); // sem divergência — é o que já se esperava.
     }
 
-    let mut journal = nas_history::Journal::open(history_dir).map_err(|e| e.to_string())?;
-    journal
-        .record(
-            nas_history::now_unix(),
-            Author::External,
-            "external-change",
-            file.to_string(),
-            0,
-            0,
-            "",
-            current_text.to_string(),
-        )
-        .map_err(|e| e.to_string())?;
-    journal
-        .flush(nas_history::now_unix())
-        .map_err(|e| e.to_string())
+    record_diff(
+        history_dir,
+        Author::External,
+        "external-change",
+        file,
+        "",
+        current_text,
+    )
 }
 
 /// `PostToolUse`, mesmo matcher: procura o registro pendente do
@@ -382,22 +405,14 @@ fn record_confirmed_edit(
         agent: AGENT.to_string(),
         session: session.to_string(),
     };
-    let mut journal = nas_history::Journal::open(history_dir).map_err(|e| e.to_string())?;
-    journal
-        .record(
-            nas_history::now_unix(),
-            author,
-            "hook-edit",
-            file.to_string(),
-            0,
-            before_text.chars().count(),
-            before_text,
-            current_text.to_string(),
-        )
-        .map_err(|e| e.to_string())?;
-    journal
-        .flush(nas_history::now_unix())
-        .map_err(|e| e.to_string())
+    record_diff(
+        history_dir,
+        author,
+        "hook-edit",
+        file,
+        &before_text,
+        current_text,
+    )
 }
 
 fn record_unpaired_edit(history_dir: &Path, file: &str, current_text: &str) -> Result<(), String> {
@@ -419,17 +434,44 @@ fn record_unpaired_edit(history_dir: &Path, file: &str, current_text: &str) -> R
         return Ok(());
     }
 
+    record_diff(
+        history_dir,
+        Author::External,
+        "external-change",
+        file,
+        "",
+        current_text,
+    )
+}
+
+/// Grava uma entrada de journal pra `file` com só o trecho que de fato
+/// mudou entre `before_text` e `after_text` — journal enxuto (revisão
+/// do PR "observacao 1"): sem isto, toda edição confirmada do hook
+/// gravava o arquivo inteiro duas vezes (antes e depois), mesmo quando
+/// só uma palavra mudou. `trim_common_range` faz o corte; usado tanto
+/// aqui (`before_text` real, do `pre-tool-use`) quanto nos dois casos
+/// sem "antes" conhecido (`before_text` vazio, onde o corte não tem
+/// efeito — já é só o texto inteiro inserido).
+fn record_diff(
+    history_dir: &Path,
+    author: Author,
+    command: &str,
+    file: &str,
+    before_text: &str,
+    after_text: &str,
+) -> Result<(), String> {
+    let (from, to, removed, inserted) = trim_common_range(before_text, after_text);
     let mut journal = nas_history::Journal::open(history_dir).map_err(|e| e.to_string())?;
     journal
         .record(
             nas_history::now_unix(),
-            Author::External,
-            "external-change",
+            author,
+            command.to_string(),
             file.to_string(),
-            0,
-            0,
-            "",
-            current_text.to_string(),
+            from,
+            to,
+            removed,
+            inserted,
         )
         .map_err(|e| e.to_string())?;
     journal
@@ -437,15 +479,49 @@ fn record_unpaired_edit(history_dir: &Path, file: &str, current_text: &str) -> R
         .map_err(|e| e.to_string())
 }
 
+/// A faixa mínima que mudou entre `before` e `after`: corta o maior
+/// prefixo e o maior sufixo comuns (em caracteres) dos dois lados e
+/// devolve `(from, to, removido, inserido)` só do miolo que sobrou —
+/// `from`/`to` contam posições de caractere em `before`, a mesma
+/// convenção de `nas_editor::TextChange`/`Journal::record` pra toda
+/// edição do usuário (ADR 0005 §1). Reconstruir `after` a partir disto
+/// é sempre: `before[..from] + inserido + before[to..]`.
+fn trim_common_range(before: &str, after: &str) -> (usize, usize, String, String) {
+    let before: Vec<char> = before.chars().collect();
+    let after: Vec<char> = after.chars().collect();
+
+    let max_common = before.len().min(after.len());
+    let mut prefix = 0;
+    while prefix < max_common && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+
+    let max_suffix = max_common - prefix;
+    let mut suffix = 0;
+    while suffix < max_suffix
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let from = prefix;
+    let to = before.len() - suffix;
+    let removed: String = before[from..to].iter().collect();
+    let inserted: String = after[prefix..after.len() - suffix].iter().collect();
+    (from, to, removed, inserted)
+}
+
 /// Resolve `file_path` (absoluto, ou relativo a `cwd`) pro caminho
 /// canônico, e confere que o resultado continua dentro da raiz do
 /// projeto — "caminhos fora da raiz do projeto são ignorados" (ADR
 /// 0009 §5). `None` nesse caso, ou se o caminho não puder ser
-/// resolvido (nenhum ancestral existente). Mesmo algoritmo de
-/// `nas-commands::context::Workspace::resolve`/`canonicalize_lenient`
+/// resolvido (nenhum ancestral existente). `nas_history::canonicalize_lenient`
 /// (tolerante a um caminho que ainda não existe — o `Write` de um
-/// arquivo novo); reimplementado aqui, pequeno o bastante, pra não
-/// criar uma dependência de `nas-term` em `nas-commands` só por isto.
+/// arquivo novo) é a mesma usada pelo `nas-term` pra chave de
+/// histórico de um buffer (`app::history_key`, revisão do PR
+/// "observacao 1") — as duas precisam concordar, senão uma edição do
+/// hook e uma mudança externa detectada pelo `nas-term` pro mesmo
+/// arquivo acabam em journals com chaves diferentes.
 fn resolve_in_project(project_root: &Path, cwd: &Path, file_path: &str) -> Option<PathBuf> {
     let candidate = Path::new(file_path);
     let joined = if candidate.is_absolute() {
@@ -454,35 +530,78 @@ fn resolve_in_project(project_root: &Path, cwd: &Path, file_path: &str) -> Optio
         cwd.join(candidate)
     };
     let canonical_root = project_root.canonicalize().ok()?;
-    let canonical = canonicalize_lenient(&joined).ok()?;
+    let canonical = nas_history::canonicalize_lenient(&joined).ok()?;
     canonical.starts_with(&canonical_root).then_some(canonical)
 }
 
-fn canonicalize_lenient(path: &Path) -> io::Result<PathBuf> {
-    if let Ok(canonical) = path.canonicalize() {
-        return Ok(canonical);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `before[..from] + inserido + before[to..]` deve sempre
+    /// reconstruir `after` de volta — a propriedade que o journal
+    /// enxuto depende de preservar.
+    fn assert_reconstructs(before: &str, after: &str) {
+        let (from, to, removed, inserted) = trim_common_range(before, after);
+        let before_chars: Vec<char> = before.chars().collect();
+        assert_eq!(
+            before_chars[from..to].iter().collect::<String>(),
+            removed,
+            "removed deveria bater com before[from..to]"
+        );
+        let mut reconstructed: String = before_chars[..from].iter().collect();
+        reconstructed.push_str(&inserted);
+        reconstructed.push_str(&before_chars[to..].iter().collect::<String>());
+        assert_eq!(
+            reconstructed, after,
+            "before[..from] + inserido + before[to..] != after"
+        );
     }
-    let mut remainder = Vec::new();
-    let mut ancestor = path.to_path_buf();
-    loop {
-        let file_name = ancestor
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "caminho inválido"))?
-            .to_owned();
-        remainder.push(file_name);
-        let Some(parent) = ancestor.parent().map(Path::to_path_buf) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "nenhum ancestral existente",
-            ));
-        };
-        if let Ok(canonical_parent) = parent.canonicalize() {
-            let mut result = canonical_parent;
-            for part in remainder.into_iter().rev() {
-                result.push(part);
-            }
-            return Ok(result);
-        }
-        ancestor = parent;
+
+    #[test]
+    fn corta_prefixo_e_sufixo_comuns() {
+        let (from, to, removed, inserted) = trim_common_range("v1", "v1-ai");
+        assert_eq!((from, to), (2, 2));
+        assert_eq!(removed, "");
+        assert_eq!(inserted, "-ai");
+        assert_reconstructs("v1", "v1-ai");
+    }
+
+    #[test]
+    fn sem_nada_em_comum_grava_tudo() {
+        let (from, to, removed, inserted) = trim_common_range("v1-usuario", "v2-ai");
+        assert_eq!((from, to), (1, 10));
+        assert_eq!(removed, "1-usuario");
+        assert_eq!(inserted, "2-ai");
+        assert_reconstructs("v1-usuario", "v2-ai");
+    }
+
+    #[test]
+    fn antes_vazio_insere_tudo_sem_cortar_nada() {
+        let (from, to, removed, inserted) = trim_common_range("", "conteudo novo");
+        assert_eq!((from, to), (0, 0));
+        assert_eq!(removed, "");
+        assert_eq!(inserted, "conteudo novo");
+        assert_reconstructs("", "conteudo novo");
+    }
+
+    #[test]
+    fn textos_iguais_nao_sobra_nada() {
+        let (from, to, removed, inserted) = trim_common_range("igual", "igual");
+        assert_eq!((from, to), (5, 5));
+        assert_eq!(removed, "");
+        assert_eq!(inserted, "");
+        assert_reconstructs("igual", "igual");
+    }
+
+    #[test]
+    fn multibyte_conta_em_caracteres_nao_em_bytes() {
+        // "café 🦀 " é o prefixo comum; o "o" final de "velho"/"novo"
+        // é sufixo comum — só "velh"/"nov" sobra no meio.
+        let (from, to, removed, inserted) = trim_common_range("café 🦀 velho", "café 🦀 novo");
+        assert_eq!(removed, "velh");
+        assert_eq!(inserted, "nov");
+        assert_eq!(from, to - removed.chars().count());
+        assert_reconstructs("café 🦀 velho", "café 🦀 novo");
     }
 }

@@ -194,7 +194,11 @@ fn edicao_do_usuario_entre_duas_edicoes_do_agente_fica_com_o_usuario_ou_desconhe
 
     assert_eq!(entries[0].author, ai("s1"));
     assert_eq!(entries[0].evidence, Evidence::Confirmed);
-    assert_eq!(entries[0].inserted, "v1-ai");
+    // Journal enxuto (revisão do PR "observacao 1"): "v1" -> "v1-ai"
+    // só acrescenta "-ai" no fim — nada removido, nada do prefixo
+    // comum repetido.
+    assert_eq!(entries[0].removed, "");
+    assert_eq!(entries[0].inserted, "-ai");
 
     assert!(
         !matches!(entries[1].author, Author::Ai { .. }),
@@ -211,8 +215,9 @@ fn edicao_do_usuario_entre_duas_edicoes_do_agente_fica_com_o_usuario_ou_desconhe
 
     assert_eq!(entries[2].author, ai("s1"));
     assert_eq!(entries[2].evidence, Evidence::Confirmed);
-    assert_eq!(entries[2].removed, "v1-usuario");
-    assert_eq!(entries[2].inserted, "v2-ai");
+    // "v1-usuario" -> "v2-ai": só o "v" do começo é comum, nada no fim.
+    assert_eq!(entries[2].removed, "1-usuario");
+    assert_eq!(entries[2].inserted, "2-ai");
 }
 
 #[test]
@@ -247,6 +252,53 @@ fn post_sem_pre_gera_desconhecida() {
         .unwrap();
     assert_eq!(last.author, Author::External);
     assert_eq!(last.hash, nas_history::hash_content(b"sem pre"));
+}
+
+#[test]
+fn notebook_edit_usa_notebook_path_em_vez_de_file_path() {
+    let project_dir = tempfile::tempdir().expect("diretório temporário");
+    let state_home = tempfile::tempdir().expect("diretório temporário");
+    let history_dir = history_dir_for(project_dir.path(), state_home.path());
+    let file_name = "caderno.ipynb";
+    let file = canonical_file(project_dir.path(), file_name);
+
+    std::fs::write(project_dir.path().join(file_name), "{}").unwrap();
+
+    // O Claude Code manda `notebook_path`, não `file_path`, no
+    // `tool_input` de `NotebookEdit` (revisão do PR "observacao 1").
+    let payload = json!({
+        "session_id": "s1",
+        "cwd": project_dir.path().display().to_string(),
+        "tool_name": "NotebookEdit",
+        "tool_use_id": "t1",
+        "tool_input": { "notebook_path": file_name },
+    });
+    assert!(
+        run_hook(
+            "pre-tool-use",
+            project_dir.path(),
+            state_home.path(),
+            &payload
+        )
+        .status
+        .success()
+    );
+    std::fs::write(project_dir.path().join(file_name), "{\"cells\": []}").unwrap();
+    assert!(
+        run_hook(
+            "post-tool-use",
+            project_dir.path(),
+            state_home.path(),
+            &payload
+        )
+        .status
+        .success()
+    );
+
+    let entries = nas_history::file_history(&history_dir, &file).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].author, ai("s1"));
+    assert_eq!(entries[0].evidence, Evidence::Confirmed);
 }
 
 #[test]

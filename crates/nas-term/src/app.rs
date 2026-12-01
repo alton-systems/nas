@@ -960,7 +960,7 @@ impl App {
         removed: String,
         inserted: String,
     ) {
-        let file = buffer_name(self.document());
+        let file = history_key(self.document());
         self.journal_record_for(file, command, from, to, removed, inserted);
     }
 
@@ -1399,7 +1399,7 @@ impl App {
         self.reload_confirm_pending = false;
         self.external_overwrite_confirm_pending = false;
 
-        let file = buffer_name(self.document());
+        let file = history_key(self.document());
         match self.document_mut().reload() {
             Ok(Some(change)) => {
                 self.journal_record_for(
@@ -1456,11 +1456,12 @@ impl App {
     /// a interface — só não detecta nada desta vez.
     fn check_external_change_at(&mut self, index: usize) -> Option<String> {
         let file = buffer_name(&self.buffers[index].document);
+        let key = history_key(&self.buffers[index].document);
         let change = self.buffers[index]
             .document
             .check_external_change()
             .ok()??;
-        self.journal_record_external(file.clone(), change);
+        self.journal_record_external(key, change);
 
         if self.buffers[index].document.is_modified() {
             return Some(format!("{file} mudou no disco — Ctrl+R recarrega"));
@@ -1692,8 +1693,9 @@ impl App {
             return;
         };
         let file = buffer_name(self.document());
+        let key = history_key(self.document());
         self.flush_history();
-        match nas_history::file_history(&history_dir, &file) {
+        match nas_history::file_history(&history_dir, &key) {
             Ok(entries) if entries.is_empty() => {
                 self.set_status_message(format!("Nenhuma edição registrada para {file}."));
             }
@@ -2862,6 +2864,28 @@ pub fn buffer_name(document: &Document) -> String {
         .path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| UNNAMED_BUFFER.to_string())
+}
+
+/// A chave de histórico de um documento: o caminho **canônico**
+/// absoluto, resolvido com o mesmo `nas_history::canonicalize_lenient`
+/// que `nas hook` usa pra toda chave que grava (journal, `last_save`,
+/// `originals` — ADR 0009 §5). Diferente de `buffer_name`: um buffer
+/// aberto por um caminho relativo (`nas src/main.rs`) guarda esse
+/// caminho como foi digitado, só juntado com o cwd (`expand_path`),
+/// nunca canonicalizado — duas chaves diferentes pro mesmo arquivo
+/// fariam o `nas-term` não achar o `last_save` que o hook gravou, e
+/// journalar de novo como `Author::External` uma edição que o hook já
+/// tinha confirmado (regressão da issue #28, revisão do PR
+/// "observacao 1"). Sem caminho (buffer sem nome), não há arquivo real
+/// pra canonicalizar — mesma convenção de `buffer_name`.
+pub fn history_key(document: &Document) -> String {
+    match document.path() {
+        Some(path) => nas_history::canonicalize_lenient(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .display()
+            .to_string(),
+        None => UNNAMED_BUFFER.to_string(),
+    }
 }
 
 /// Traduz um `KeyEvent` do crossterm para a tecla neutra do nas-keys.
@@ -4413,6 +4437,83 @@ mod tests {
         assert!(
             !entries.iter().any(|e| e.author == Author::External),
             "nao deveria ter journalado de novo como External: {entries:?}"
+        );
+    }
+
+    /// Mesma proteção do teste acima, mas provando o bug relatado na
+    /// revisão do PR "observacao 1": a chave de histórico do
+    /// `nas-term` era `buffer_name` — o caminho exatamente como foi
+    /// digitado (só resolvido contra o cwd se relativo, `expand_path`),
+    /// nunca canonicalizado — enquanto o hook sempre grava com o
+    /// caminho canônico (`canonicalize_lenient`, que segue links
+    /// simbólicos). Um caminho absoluto que atravessa um link
+    /// simbólico (comum: raiz de projeto montada ou apontada por um
+    /// link, ex. um "current" apontando pra um diretório versionado)
+    /// expõe a diferença — mudar o cwd do processo não serve pra
+    /// reproduzir isto: `getcwd(2)` já devolve o caminho resolvido,
+    /// nunca o link.
+    #[cfg(unix)]
+    #[test]
+    fn o_nas_term_usa_chave_canonica_mesmo_abrindo_por_caminho_que_atravessa_um_link() {
+        let real_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+        let link_container = tempfile::tempdir().expect("diretório temporário");
+        let link_dir = link_container.path().join("link");
+        std::os::unix::fs::symlink(real_dir.path(), &link_dir).expect("criar link simbólico");
+
+        let real_path = real_dir.path().join("a.txt");
+        fs::write(&real_path, "original").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, real_dir.path(), state_home.path());
+
+        // Abre por um caminho absoluto que passa pelo link — como o
+        // Claude Code chamaria `nas <link>/a.txt` se a raiz do
+        // projeto fosse acessada por esse link.
+        let path_via_link = link_dir.join("a.txt");
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path_via_link.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            buffer_name(app.document()),
+            path_via_link.display().to_string(),
+            "o buffer deveria guardar o caminho exatamente como foi digitado, com o link"
+        );
+
+        // O que `nas hook post-tool-use` gravaria: sempre a chave
+        // canônica (resolvendo o link), nunca o caminho como foi
+        // digitado.
+        let hook_author = Author::Ai {
+            agent: "claude-code".to_string(),
+            session: "sessao-hook".to_string(),
+        };
+        let canonical_key = real_path
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        fs::write(&real_path, "editado pelo hook").unwrap();
+        nas_history::record_last_save(
+            &history_dir,
+            &canonical_key,
+            b"editado pelo hook",
+            hook_author,
+        )
+        .unwrap();
+
+        // `nas-term` percebe a.txt mudado por fora — se a chave que
+        // ele usa não bater com a canônica do hook, journalaria de
+        // novo como `Author::External` (issue #28). Lê o journal
+        // inteiro, não filtrado por `canonical_key`: uma chave errada
+        // gravaria a entrada duplicada sob *outra* chave (o caminho
+        // com o link), invisível a um filtro pela canônica.
+        app.check_external_changes();
+        app.flush_history();
+
+        let all_entries = journal_entries(&history_dir);
+        assert!(
+            !all_entries.iter().any(|e| e.author == Author::External),
+            "nao deveria ter journalado de novo como External, em nenhuma chave: {all_entries:?}"
         );
     }
 
