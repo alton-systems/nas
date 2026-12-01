@@ -43,6 +43,15 @@ impl Workspace {
         &self.root
     }
 
+    /// `root`, canonicalizada — a forma que toda chave de histórico
+    /// válida pra este projeto precisa começar com
+    /// (`nas_history::is_valid_project_key`, bug "chaves legadas").
+    /// Reaproveitada por [`Workspace::resolve`], que já precisava do
+    /// mesmo cálculo.
+    pub fn canonical_root(&self) -> io::Result<PathBuf> {
+        self.root.canonicalize()
+    }
+
     pub fn history_dir(&self) -> Option<&Path> {
         self.history_dir.as_deref()
     }
@@ -67,7 +76,7 @@ impl Workspace {
             self.root.join(candidate)
         };
 
-        let canonical_root = self.root.canonicalize()?;
+        let canonical_root = self.canonical_root()?;
         let canonical = canonicalize_lenient(&joined)?;
 
         if !canonical.starts_with(&canonical_root) {

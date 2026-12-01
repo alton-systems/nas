@@ -443,6 +443,15 @@ impl App {
         project.ensure_history_dir(state_home).ok()
     }
 
+    /// A raiz canônica do projeto ligado — `None` sem
+    /// `attach_project` (mesma condição de `history_dir`). Usada pra
+    /// filtrar uma chave de histórico inválida pra este projeto
+    /// (`nas_history::is_valid_project_key` — bug "chaves legadas")
+    /// antes de incluí-la numa revisão ou restaurar um checkpoint.
+    fn project_root(&self) -> Option<&Path> {
+        Some(self.project.as_ref()?.0.root())
+    }
+
     pub fn document(&self) -> &Document {
         &self.buffers[self.active].document
     }
@@ -1908,12 +1917,34 @@ impl App {
         // nunca inclui arquivo demais: um arquivo rastreado há muito
         // tempo e sem mudança nenhuma desde então só dá `old == new`
         // mais abaixo, e é pulado.
+        //
+        // Uma chave inválida pra este projeto (relativa, de antes da
+        // chave canônica, ou de um arquivo fora da raiz —
+        // `nas_history::is_valid_project_key`) é ignorada aqui, nos
+        // dois lados (`checkpoint.files` pode já carregar uma chave
+        // dessas de um checkpoint de sessão antigo, de antes deste
+        // filtro existir) — bug "chaves legadas": sem isto, ela
+        // apareceria em toda revisão como "arquivo removido", e
+        // aceitar/rejeitar esse trecho recriaria um arquivo no lugar
+        // errado.
+        let project_root = self.project_root();
         let originals = nas_history::list_tracked(history_dir).unwrap_or_default();
         let mut paths: Vec<String> = checkpoint
             .files
             .iter()
             .map(|f| f.path.clone())
             .chain(originals.iter().map(|o| o.path.clone()))
+            .filter(|path| {
+                let valid =
+                    project_root.is_some_and(|root| nas_history::is_valid_project_key(root, path));
+                if !valid {
+                    tracing::debug!(
+                        key = %path,
+                        "revisão: chave de histórico inválida pra este projeto, ignorada"
+                    );
+                }
+                valid
+            })
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -2475,8 +2506,13 @@ impl App {
     /// só sabe escrever num buffer aberto ou direto no disco, via
     /// `RestoreTarget` (implementado abaixo).
     fn perform_restore(&mut self, history_dir: &Path, checkpoint: &CheckpointManifest) {
+        let Some(project_root) = self.project_root().map(Path::to_path_buf) else {
+            self.set_status_message("Histórico não disponível.".to_string());
+            return;
+        };
         let report = nas_history::restore(
             history_dir,
+            &project_root,
             checkpoint,
             Author::User,
             nas_history::now_unix(),
@@ -2501,11 +2537,35 @@ impl App {
     /// arquivo de um checkpoint) — já canônica; acha o buffer por
     /// `find_buffer_by_key`, nunca comparando a string crua (revisão
     /// do PR "observacao 1b").
+    ///
+    /// Se as duas tentativas acima falharem, recanonicaliza `path`
+    /// (`canonicalize_lenient`) e tenta de novo — a resolução plena de
+    /// hoje pode diferir da que a chave guarda se algo no caminho
+    /// mudou desde que ela foi capturada (um ancestral que não
+    /// existia virou link simbólico depois, por exemplo): o arquivo
+    /// pode existir "no mesmo lugar", só não achável pela string
+    /// literal (revisão do bug "chaves legadas"). Sem efeito (mesma
+    /// string, mesmo resultado) quando `path` já é a forma canônica
+    /// atual — o caso comum.
     fn current_content_for(&self, path: &str) -> Option<Vec<u8>> {
         if let Some(index) = self.find_buffer_by_key(path) {
             return Some(self.buffers[index].document.full_text().into_bytes());
         }
-        std::fs::read(path).ok()
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+
+        let recanonical = nas_history::canonicalize_lenient(Path::new(path))
+            .ok()?
+            .display()
+            .to_string();
+        if recanonical == path {
+            return None;
+        }
+        if let Some(index) = self.find_buffer_by_key(&recanonical) {
+            return Some(self.buffers[index].document.full_text().into_bytes());
+        }
+        std::fs::read(&recanonical).ok()
     }
 
     /// Escreve `content` em `path` (uma chave do histórico, já
@@ -4945,6 +5005,79 @@ mod tests {
         assert!(
             message.contains("rejeitado"),
             "mensagem deveria confirmar a rejeição: {message}"
+        );
+    }
+
+    /// Bug "chaves legadas": uma chave relativa (de antes da chave
+    /// canônica) já rastreada em `originals/`, sem nada a ver com o
+    /// arquivo de verdade que mudou, nunca deveria aparecer na
+    /// revisão — nem como trecho normal, nem como "arquivo removido".
+    #[test]
+    fn revisao_nao_mostra_falso_removido_pra_chave_legada_invalida() {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, project_dir.path(), state_home.path());
+
+        let (path, _) = ai_checkpoint_and_disk(
+            &history_dir,
+            project_dir.path(),
+            "arquivo.txt",
+            "original\n",
+            "mudou\n",
+            "sessao-1",
+            100,
+        );
+        // Chave legada, sem nenhum arquivo real correspondente — nunca
+        // deveria entrar na revisão deste checkpoint.
+        nas_history::ensure_tracked(&history_dir, "legado.rs", None).unwrap();
+
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('v')));
+
+        let session = app.review.as_ref().expect("revisão deveria estar aberta");
+        assert_eq!(
+            session.hunks.len(),
+            1,
+            "só o trecho de verdade: {:?}",
+            session.hunks
+        );
+        assert_eq!(session.hunks[0].file, path.display().to_string());
+        assert!(
+            session.hunks.iter().all(|h| h.file != "legado.rs"),
+            "chave legada (relativa) não deveria aparecer na revisão: {:?}",
+            session.hunks
+        );
+    }
+
+    /// Bug "chaves legadas", item 3: uma chave válida, mas gravada
+    /// antes de um ancestral do caminho virar link simbólico, não
+    /// deveria aparecer como "arquivo removido" — o conteúdo existe
+    /// no mesmo lugar de sempre, só achável agora pela forma canônica
+    /// recalculada, não pela string literal que foi gravada.
+    #[test]
+    #[cfg(unix)]
+    fn current_content_for_acha_buffer_recanonicalizando_a_chave_antiga() {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let root = project_dir.path();
+        let target = root.join("destino-real");
+        fs::create_dir(&target).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let doc = Document::open(link.join("novo.txt")).expect("abrir (novo, sem disco)");
+        app.buffers.push(Buffer::new(doc));
+        app.active = app.buffers.len() - 1;
+        app.document_mut().replace_all("conteudo so no buffer");
+
+        // A chave "antiga" — a mesma string com que o buffer foi
+        // aberto, sem passar pela resolução do link simbólico.
+        let chave_antiga = link.join("novo.txt").display().to_string();
+        assert_eq!(
+            app.current_content_for(&chave_antiga),
+            Some(b"conteudo so no buffer".to_vec())
         );
     }
 

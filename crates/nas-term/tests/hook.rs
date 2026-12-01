@@ -150,6 +150,52 @@ fn sessao_completa_gera_autoria_confirmada_e_um_checkpoint_de_sessao() {
     );
 }
 
+/// Bug "chaves legadas": uma chave relativa (de antes da chave
+/// canônica) e uma absoluta de outro projeto, já em `originals/`
+/// antes desta sessão existir, não deveriam entrar no checkpoint de
+/// sessão que `session-start` cria — ele copia todo
+/// `originals::list`; sem o filtro (`nas_history::is_valid_project_key`),
+/// as duas apareceriam nesse checkpoint (e em toda revisão) pra
+/// sempre, mesmo não tendo nada a ver com este projeto.
+#[test]
+fn session_start_ignora_chaves_legadas_invalidas_no_checkpoint() {
+    let project_dir = tempfile::tempdir().expect("diretório temporário");
+    let state_home = tempfile::tempdir().expect("diretório temporário");
+    let history_dir = history_dir_for(project_dir.path(), state_home.path());
+
+    nas_history::ensure_tracked(&history_dir, "legado.rs", None).expect("rastrear legado");
+    nas_history::ensure_tracked(
+        &history_dir,
+        "/tmp/outro-projeto/sample.txt",
+        Some(b"outro"),
+    )
+    .expect("rastrear fora da raiz");
+
+    let start_payload = json!({
+        "session_id": "s1",
+        "cwd": project_dir.path().display().to_string(),
+    });
+    let r = run_hook(
+        "session-start",
+        project_dir.path(),
+        state_home.path(),
+        &start_payload,
+    );
+    assert!(r.status.success());
+
+    let checkpoints = nas_history::list_checkpoints(&history_dir).unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    let paths: Vec<&str> = checkpoints[0]
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(
+        !paths.contains(&"legado.rs") && !paths.contains(&"/tmp/outro-projeto/sample.txt"),
+        "chaves inválidas não deveriam entrar no checkpoint de sessão: {paths:?}"
+    );
+}
+
 #[test]
 fn edicao_do_usuario_entre_duas_edicoes_do_agente_fica_com_o_usuario_ou_desconhecida() {
     let project_dir = tempfile::tempdir().expect("diretório temporário");
@@ -515,8 +561,13 @@ fn restaurar_o_checkpoint_de_sessao_desfaz_o_que_o_agente_fez() {
     // Restaura o checkpoint "antes da sessão" — desfaz o que o
     // agente fez: o arquivo criado por ele volta a não existir.
     let mut target = DiskTarget;
+    let project_root = project_dir
+        .path()
+        .canonicalize()
+        .expect("canonicalizar raiz");
     let report = nas_history::restore(
         &history_dir,
+        &project_root,
         &session_checkpoint,
         Author::User,
         nas_history::now_unix(),

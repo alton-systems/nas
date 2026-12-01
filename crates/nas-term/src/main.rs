@@ -1,6 +1,7 @@
 //! Binário do nas: interface ratatui/crossterm e loop de eventos.
 
 mod app;
+mod history_cli;
 mod hook;
 mod hooks_install;
 mod logging;
@@ -61,6 +62,14 @@ async fn main() -> io::Result<()> {
     // (stdout/stderr, código de saída), não um hook.
     if std::env::args().nth(1).as_deref() == Some("hooks") {
         return run_hooks_command();
+    }
+
+    // `nas history prune-keys`: lista (e remove, com confirmação) uma
+    // chave de histórico que não vale mais pra este projeto — bug
+    // "chaves legadas". Mesmo padrão de `nas hooks`: comando de linha
+    // de comando normal, sai antes de qualquer terminal.
+    if std::env::args().nth(1).as_deref() == Some("history") {
+        return run_history_command();
     }
 
     // Verificado antes de qualquer outra coisa — `--check-config`
@@ -184,6 +193,12 @@ fn run_hooks_command() -> io::Result<()> {
     let _ = logging::init();
     let args: Vec<String> = std::env::args().skip(2).collect();
     hooks_install::run(args)
+}
+
+fn run_history_command() -> io::Result<()> {
+    let _ = logging::init();
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    history_cli::run(args)
 }
 
 /// `nas --check-config`: valida as duas camadas de dados

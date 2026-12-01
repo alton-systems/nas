@@ -170,6 +170,29 @@ prática, isso só importa pra um projeto cujo caminho (ou o de algum
 arquivo aberto nele) envolvia um link simbólico ou um caminho relativo
 distinto antes desta etapa.
 
+### Chave inválida pra este projeto (bug "chaves legadas")
+
+Uma chave relativa (do parágrafo acima) ou um caminho absoluto de um
+arquivo fora da raiz do projeto (um arquivo de outro projeto aberto na
+mesma sessão do `nas-term`) nunca é uma chave **válida** pra este
+projeto — `nas_history::is_valid_project_key` é a regra única: só um
+caminho absoluto dentro da raiz canônica do projeto conta. O
+checkpoint de sessão (`nas hook session-start`, e o equivalente em
+`nas-commands`), a revisão (`Ctrl+t v`) e restaurar um checkpoint
+(`Ctrl+t r`) ignoram (nunca apagam) uma chave assim — sem isto, ela
+apareceria em toda revisão deste projeto como "arquivo removido", e
+aceitar ou rejeitar esse trecho recriaria um arquivo no lugar errado.
+
+`nas history prune-keys` lista as chaves inválidas já gravadas em
+`originals/`/`last_saves/` deste projeto, com o motivo (`relativa` ou
+`fora da raiz`), e remove (com confirmação `[s/N]`; `--yes` pula) só
+esses dois registros — nunca o `journal.jsonl` nem os objetos
+guardados (a história, incluindo a autoria dessas entradas, continua
+legível por `Ctrl+t a`). Não migra uma chave relativa pra canônica
+automaticamente, mesmo que o arquivo exista de forma inequívoca sob a
+raiz — só lista o motivo; quem decide se aquele arquivo deveria voltar
+a ser rastreado é quem roda o comando, editando-o de novo.
+
 ## Falhar aberto e rápido
 
 `nas hook` nunca impede uma edição do agente: sempre termina com

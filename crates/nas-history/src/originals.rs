@@ -119,6 +119,21 @@ pub fn get(history_dir: &Path, file: &str) -> io::Result<Option<OriginalEntry>> 
     }
 }
 
+/// Remove o registro original de `file` — usado só por
+/// `nas history prune-keys` (bug "chaves legadas") pra apagar uma
+/// chave que `nas_history::validate_project_key` já confirmou ser
+/// inválida pra este projeto; nunca chamado "na dúvida". Não é erro
+/// se não houver registro nenhum pra `file`. Nunca toca `journal` nem
+/// `objects/` — só este registro.
+pub fn remove(history_dir: &Path, file: &str) -> io::Result<()> {
+    let _lock = crate::lock::HistoryLock::acquire(history_dir)?;
+    match fs::remove_file(entry_path(history_dir, file)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Todo arquivo já rastreado (teve ao menos uma edição, nesta sessão
 /// ou numa anterior) — a lista completa de arquivos que um checkpoint
 /// novo deveria registrar.
@@ -220,5 +235,23 @@ mod tests {
     fn list_sem_nenhum_arquivo_rastreado_e_vazia() {
         let dir = tempfile::tempdir().unwrap();
         assert!(list(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_apaga_so_o_registro_pedido() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_tracked(dir.path(), "a.txt", Some(b"a")).unwrap();
+        ensure_tracked(dir.path(), "b.txt", Some(b"b")).unwrap();
+
+        remove(dir.path(), "a.txt").unwrap();
+
+        assert!(get(dir.path(), "a.txt").unwrap().is_none());
+        assert!(get(dir.path(), "b.txt").unwrap().is_some());
+    }
+
+    #[test]
+    fn remove_sem_registro_nenhum_nao_e_erro() {
+        let dir = tempfile::tempdir().unwrap();
+        remove(dir.path(), "nunca-rastreado.txt").expect("não deveria falhar");
     }
 }

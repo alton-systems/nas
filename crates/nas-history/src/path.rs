@@ -11,6 +11,51 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Por que uma chave de histórico (journal, `originals`,
+/// `last_saves`, ou um arquivo dentro de um manifesto de checkpoint)
+/// não vale mais pra este projeto — ver [`validate_project_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidKeyReason {
+    /// Não é um caminho absoluto — a convenção anterior à chave
+    /// canônica (docs/observacao.md, "Chave de histórico: caminho
+    /// canônico"; bug "chaves legadas").
+    Relative,
+    /// É absoluto, mas fora da raiz canônica deste projeto — um
+    /// arquivo aberto (e editado) de outro projeto na mesma sessão.
+    OutsideRoot,
+}
+
+/// Uma chave de histórico é válida pra este projeto se, e só se, for
+/// um caminho absoluto dentro da raiz canônica do projeto (`root`,
+/// já canônica — `ProjectId::root`) — a mesma convenção que toda
+/// escrita nova já segue (`history_key` em `nas-term`,
+/// `resolve_in_project` em `nas hook`, `Workspace::resolve` em
+/// `nas-commands`). Checkpoint de sessão, revisão e restaurar
+/// checkpoint usam esta regra pra ignorar (nunca apagar) uma chave
+/// legada — relativa (de antes da chave canônica) ou de um arquivo
+/// fora da raiz, que nunca deveria entrar no checkpoint/revisão deste
+/// projeto (bug "chaves legadas"). Comparado por prefixo de
+/// componentes (`Path::starts_with`), nunca canonicalizando `key` de
+/// novo — ele pode apontar pra um arquivo que não existe mais, e
+/// `canonicalize_lenient` não teria como confirmar nada contra o
+/// disco nesse caso.
+pub fn validate_project_key(root: &Path, key: &str) -> Result<(), InvalidKeyReason> {
+    let path = Path::new(key);
+    if !path.is_absolute() {
+        return Err(InvalidKeyReason::Relative);
+    }
+    if !path.starts_with(root) {
+        return Err(InvalidKeyReason::OutsideRoot);
+    }
+    Ok(())
+}
+
+/// Atalho de [`validate_project_key`] pra quem só precisa do
+/// booleano (filtrar uma lista), não do motivo.
+pub fn is_valid_project_key(root: &Path, key: &str) -> bool {
+    validate_project_key(root, key).is_ok()
+}
+
 pub fn canonicalize_lenient(path: &Path) -> io::Result<PathBuf> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
@@ -71,5 +116,37 @@ mod tests {
             resolved,
             dir.path().canonicalize().unwrap().join("sub/novo.txt")
         );
+    }
+
+    #[test]
+    fn chave_absoluta_dentro_da_raiz_e_valida() {
+        let root = Path::new("/projeto");
+        assert_eq!(validate_project_key(root, "/projeto/src/a.rs"), Ok(()));
+    }
+
+    #[test]
+    fn chave_relativa_e_invalida() {
+        let root = Path::new("/projeto");
+        assert_eq!(
+            validate_project_key(root, "a.rs"),
+            Err(InvalidKeyReason::Relative)
+        );
+    }
+
+    #[test]
+    fn chave_absoluta_fora_da_raiz_e_invalida() {
+        let root = Path::new("/projeto");
+        assert_eq!(
+            validate_project_key(root, "/tmp/outro/a.rs"),
+            Err(InvalidKeyReason::OutsideRoot)
+        );
+    }
+
+    #[test]
+    fn is_valid_project_key_e_so_o_booleano() {
+        let root = Path::new("/projeto");
+        assert!(is_valid_project_key(root, "/projeto/a.rs"));
+        assert!(!is_valid_project_key(root, "a.rs"));
+        assert!(!is_valid_project_key(root, "/fora/a.rs"));
     }
 }

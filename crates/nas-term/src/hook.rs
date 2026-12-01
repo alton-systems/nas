@@ -208,11 +208,27 @@ fn session_start(input: &str) -> Result<(), String> {
 /// então lê sempre do disco. Um arquivo que não dá pra ler (apagado,
 /// sem permissão, caminho que não existe mais) simplesmente não
 /// entra — `create_checkpoint` já tolera uma lista menor que todo
-/// arquivo rastreado.
+/// arquivo rastreado. Uma chave que não é mais válida pra este
+/// projeto (`nas_history::is_valid_project_key` — relativa, de antes
+/// da chave canônica, ou de um arquivo fora da raiz) também não
+/// entra: bug "chaves legadas" — sem isto, ela apareceria em todo
+/// checkpoint de sessão (e, por consequência, em toda revisão) deste
+/// projeto pra sempre.
 fn tracked_files_from_disk(history_dir: &Path, project_root: &Path) -> Vec<(String, Vec<u8>)> {
     nas_history::list_tracked(history_dir)
         .unwrap_or_default()
         .into_iter()
+        .filter(|entry| {
+            let valid = nas_history::is_valid_project_key(project_root, &entry.path);
+            if !valid {
+                tracing::debug!(
+                    key = %entry.path,
+                    root = %project_root.display(),
+                    "nas hook: chave de histórico inválida pra este projeto, ignorada no checkpoint de sessão"
+                );
+            }
+            valid
+        })
         .filter_map(|entry| {
             let content = read_tracked_content(project_root, &entry.path)?;
             Some((entry.path, content))
