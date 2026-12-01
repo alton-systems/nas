@@ -1215,6 +1215,20 @@ impl App {
             return;
         }
 
+        // Caminho exato não bateu com nenhum buffer — mas pode ainda
+        // ser o mesmo arquivo doutro jeito (`src/x.rs` vs `./src/x.rs`,
+        // ou um caminho que atravessa um link simbólico): compara
+        // pela chave canônica antes de abrir um segundo buffer do
+        // mesmo arquivo (revisão do PR "observacao 1b").
+        let key = nas_history::canonicalize_lenient(&resolved)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| resolved.display().to_string());
+        if let Some(index) = self.find_buffer_by_key(&key) {
+            self.active = index;
+            self.check_external_change_active();
+            return;
+        }
+
         match Document::open(&resolved) {
             Ok(document) => {
                 self.buffers.push(Buffer::new(document));
@@ -1233,6 +1247,24 @@ impl App {
         self.buffers
             .iter()
             .position(|b| b.document.path() == Some(path))
+    }
+
+    /// Acha o buffer aberto cuja chave de histórico (`history_key`) é
+    /// `key` — pra comparar com um caminho que já vem canonicalizado
+    /// do histórico (um `hunk.file` de revisão, o arquivo de um
+    /// checkpoint sendo restaurado). Essas chaves são sempre
+    /// canônicas (ADR 0009 §5); comparar com `document.path()` direto
+    /// (`find_buffer_by_path`) ou com `buffer_name` (o nome de
+    /// exibição, nunca canonicalizado) erra sempre que o buffer foi
+    /// aberto por um caminho relativo ou que atravessa um link
+    /// simbólico — duas strings diferentes pro mesmo arquivo, a
+    /// mesma causa da issue #28 que `history_key` corrige do outro
+    /// lado (gravar), agora do lado de achar um buffer já aberto
+    /// (revisão do PR "observacao 1b").
+    fn find_buffer_by_key(&self, key: &str) -> Option<usize> {
+        self.buffers
+            .iter()
+            .position(|b| history_key(&b.document) == key)
     }
 
     /// Troca pro primeiro buffer aberto cujo nome contém `query`. Com
@@ -2114,8 +2146,8 @@ impl App {
         // buffer que o usuário não sabia que existia. O buffer
         // continua aberto depois (mesmo ponto: `u`, fora da revisão,
         // continua desfazendo esta mesma transação).
-        let already_open = self.find_buffer_by_path(Path::new(&hunk.file)).is_some();
-        let buffer_index = match self.find_buffer_by_path(Path::new(&hunk.file)) {
+        let already_open = self.find_buffer_by_key(&hunk.file).is_some();
+        let buffer_index = match self.find_buffer_by_key(&hunk.file) {
             Some(index) => index,
             None => match Document::open(&hunk.file) {
                 Ok(document) => {
@@ -2177,8 +2209,8 @@ impl App {
             return;
         }
 
-        let already_open = self.find_buffer_by_path(Path::new(&hunk.file)).is_some();
-        let buffer_index = match self.find_buffer_by_path(Path::new(&hunk.file)) {
+        let already_open = self.find_buffer_by_key(&hunk.file).is_some();
+        let buffer_index = match self.find_buffer_by_key(&hunk.file) {
             Some(index) => index,
             None => match Document::open(&hunk.file) {
                 Ok(document) => {
@@ -2464,35 +2496,32 @@ impl App {
 
     /// O conteúdo atual de `path` — do buffer aberto, se houver um; senão,
     /// do próprio arquivo em disco. `None` se não há buffer aberto e o
-    /// arquivo não existe (ou não pode ser lido) em disco.
+    /// arquivo não existe (ou não pode ser lido) em disco. `path` é
+    /// sempre uma chave do histórico (um `hunk.file` de revisão, o
+    /// arquivo de um checkpoint) — já canônica; acha o buffer por
+    /// `find_buffer_by_key`, nunca comparando a string crua (revisão
+    /// do PR "observacao 1b").
     fn current_content_for(&self, path: &str) -> Option<Vec<u8>> {
-        if let Some(buffer) = self
-            .buffers
-            .iter()
-            .find(|b| buffer_name(&b.document) == path)
-        {
-            return Some(buffer.document.full_text().into_bytes());
+        if let Some(index) = self.find_buffer_by_key(path) {
+            return Some(self.buffers[index].document.full_text().into_bytes());
         }
         std::fs::read(path).ok()
     }
 
-    /// Escreve `content` em `path`: se há um buffer aberto com esse
-    /// caminho, substitui o conteúdo dele (via `replace_all`, que
-    /// entra no desfazer por tecla do buffer) e salva; senão, abre o
-    /// arquivo como um `Document` descartável só pra escrever —
-    /// restaurar afeta o arquivo, não só um buffer que porventura
-    /// esteja aberto. Em ambos os casos, salvar também grava o
-    /// arquivo em disco de uma vez, sem deixar o resultado "só na
-    /// memória". Journala como `"restore-checkpoint"`. Propaga
-    /// qualquer erro de gravação (ex.: sem permissão de escrita) —
-    /// nunca ignorado, quem chama reporta qual arquivo falhou e por
-    /// quê.
+    /// Escreve `content` em `path` (uma chave do histórico, já
+    /// canônica — mesma convenção de `current_content_for`): se há um
+    /// buffer aberto com essa chave (`find_buffer_by_key`), substitui
+    /// o conteúdo dele (via `replace_all`, que entra no desfazer por
+    /// tecla do buffer) e salva; senão, abre o arquivo como um
+    /// `Document` descartável só pra escrever — restaurar afeta o
+    /// arquivo, não só um buffer que porventura esteja aberto. Em
+    /// ambos os casos, salvar também grava o arquivo em disco de uma
+    /// vez, sem deixar o resultado "só na memória". Journala como
+    /// `"restore-checkpoint"`. Propaga qualquer erro de gravação (ex.:
+    /// sem permissão de escrita) — nunca ignorado, quem chama reporta
+    /// qual arquivo falhou e por quê.
     fn restore_file(&mut self, path: &str, content: &str) -> io::Result<()> {
-        if let Some(index) = self
-            .buffers
-            .iter()
-            .position(|b| buffer_name(&b.document) == path)
-        {
+        if let Some(index) = self.find_buffer_by_key(path) {
             let change = self.buffers[index].document.replace_all(content);
             self.buffers[index].document.save()?;
             self.journal_record_for(
@@ -3346,6 +3375,55 @@ mod tests {
         assert_eq!(app.active, first_open_index);
     }
 
+    /// Mesma proteção do teste acima, mas pelo caminho canônico: um
+    /// caminho que atravessa um link simbólico não bate, caractere a
+    /// caractere, com o caminho real — sem comparar pela chave
+    /// canônica (`find_buffer_by_key`) em `open_file`, `:open a.txt`
+    /// (ou um caminho via link) abriria um segundo buffer do mesmo
+    /// arquivo, perdendo de vista a edição não salva do primeiro
+    /// (revisão do PR "observacao 1b").
+    #[cfg(unix)]
+    #[test]
+    fn abrir_pelo_caminho_canonico_reusa_buffer_aberto_por_um_caminho_que_atravessa_um_link() {
+        let real_dir = tempfile::tempdir().expect("diretório temporário");
+        let link_container = tempfile::tempdir().expect("diretório temporário");
+        let link_dir = link_container.path().join("link");
+        std::os::unix::fs::symlink(real_dir.path(), &link_dir).expect("criar link simbólico");
+        let path = real_dir.path().join("a.txt");
+        fs::write(&path, "conteudo").unwrap();
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+
+        let path_via_link = link_dir.join("a.txt");
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path_via_link.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.buffers.len(), 2);
+        let first_open_index = app.active;
+        type_text(&mut app, " edicao local nao salva");
+
+        // simula estar noutro buffer no momento de reabrir — sem
+        // isto, o "active" já estaria certo mesmo sem reusar nada.
+        app.active = 0;
+
+        // abre o mesmo arquivo de novo, agora pelo caminho real (sem
+        // o link) — deveria reusar o buffer existente, não abrir
+        // outro (o que perderia a edição local não salva de vista).
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+
+        assert_eq!(app.buffers.len(), 2, "não deveria duplicar o buffer");
+        assert_eq!(app.active, first_open_index);
+        assert!(
+            app.buffers[first_open_index]
+                .document
+                .full_text()
+                .contains("edicao local nao salva"),
+            "deveria ser o mesmo buffer, com a edição local ainda lá"
+        );
+    }
+
     #[test]
     fn ctrl_b_troca_de_buffer_pelo_nome() {
         let dir = tempfile::tempdir().expect("diretório temporário");
@@ -4175,6 +4253,78 @@ mod tests {
         assert_eq!(fs::read_to_string(&file_path).unwrap(), "conteudo original");
     }
 
+    /// Revisão do PR "observacao 1b": restaurar um checkpoint precisa
+    /// achar o buffer já aberto mesmo quando ele foi reaberto por um
+    /// caminho diferente do que o checkpoint guardou (aqui, através
+    /// de um link simbólico) — sem `find_buffer_by_key`, a restauração
+    /// não achava o buffer, lia e escrevia direto no disco por um
+    /// `Document` descartável, deixando a edição local não salva no
+    /// buffer velho, agora em conflito com o disco.
+    #[cfg(unix)]
+    #[test]
+    fn restaurar_substitui_o_buffer_aberto_por_um_caminho_que_atravessa_um_link() {
+        let real_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+        let link_container = tempfile::tempdir().expect("diretório temporário");
+        let link_dir = link_container.path().join("link");
+        std::os::unix::fs::symlink(real_dir.path(), &link_dir).expect("criar link simbólico");
+        let path = real_dir.path().join("arquivo.txt");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        attached_full_history(&mut app, real_dir.path(), state_home.path());
+
+        // checkpoint "a": "versao 1", criado com o arquivo aberto
+        // pelo caminho real.
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "versao 1");
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('n')));
+        type_str(&mut app, "checkpoint-a");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(ctrl_key(KeyCode::Char('s'))); // salva
+        app.handle_key(ctrl_key(KeyCode::Char('k'))); // fecha o buffer
+        assert_eq!(app.buffers.len(), 1);
+
+        // reabre pelo link — caminho diferente do que o checkpoint
+        // guardou — e faz uma edição local não salva.
+        let path_via_link = link_dir.join("arquivo.txt");
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path_via_link.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('K')));
+        type_text(&mut app, " edicao local nao salva");
+
+        // restaura o checkpoint "a" — deveria substituir o conteúdo
+        // deste buffer já aberto (ainda que por outro caminho), não
+        // ler/escrever só o disco por fora.
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('r')));
+        type_str(&mut app, "checkpoint-a");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert_eq!(
+            app.buffers.len(),
+            2,
+            "não deveria ter aberto um buffer novo pra restaurar"
+        );
+        let index = app
+            .find_buffer_by_key(&path.to_string_lossy())
+            .expect("o buffer deveria continuar aberto");
+        assert_eq!(
+            app.buffers[index].document.full_text(),
+            "versao 1",
+            "restaurar deveria ter substituído o conteúdo do buffer aberto, \
+             descartando a edição local não salva"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "versao 1",
+            "restaurar também grava o arquivo em disco"
+        );
+    }
+
     /// Teste de ponta a ponta da etapa 3e (ADR 0006 §6): uma sessão
     /// de IA — simulada aqui pelo mesmo `nas_commands::Registry` que
     /// `nas --mcp` usa por dentro (ADR 0006 §3), sem subir o processo
@@ -4651,6 +4801,87 @@ mod tests {
         assert!(
             message.contains("recusado"),
             "mensagem deveria explicar a recusa: {message}"
+        );
+    }
+
+    /// Revisão do PR "observacao 1b": rejeitar um trecho precisa achar
+    /// o buffer já aberto mesmo quando ele foi aberto por um caminho
+    /// diferente do que o checkpoint guardou (aqui, atravessando um
+    /// link simbólico) — `hunk.file` é sempre canônico (ADR 0009 §5).
+    /// Sem `find_buffer_by_key`, a rejeição não achava o buffer aberto
+    /// (`já_aberto = false`) e caía no outro ramo: abre um `Document`
+    /// descartável, aplica a rejeição nele e, por não achar o buffer,
+    /// **salva direto no disco** (mesmo que o usuário nunca tivesse
+    /// pedido pra salvar) — o buffer velho (ainda aberto, com o
+    /// conteúdo de antes) fica em conflito com o disco. Achando o
+    /// buffer certo, a rejeição fica só em memória — não salva
+    /// sozinha — exatamente como já é documentado pra este mesmo
+    /// caminho sem link (`review_reject`, "o buffer continua aberto
+    /// depois").
+    #[cfg(unix)]
+    #[test]
+    fn rejeitar_acha_o_buffer_aberto_por_um_caminho_que_atravessa_um_link() {
+        let real_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+        let link_container = tempfile::tempdir().expect("diretório temporário");
+        let link_dir = link_container.path().join("link");
+        std::os::unix::fs::symlink(real_dir.path(), &link_dir).expect("criar link simbólico");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, real_dir.path(), state_home.path());
+
+        let (path, _) = ai_checkpoint_and_disk(
+            &history_dir,
+            real_dir.path(),
+            "arquivo.txt",
+            "linha original\n",
+            "linha editada pela ia\n",
+            "sessao-1",
+            100,
+        );
+
+        // Abre o mesmo arquivo pelo link — sem nenhuma edição local
+        // ainda, só pra provar que o buffer certo foi achado.
+        let path_via_link = link_dir.join("arquivo.txt");
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path_via_link.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        let buffer_count_before = app.buffers.len();
+
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('v')));
+        move_cursor_to_hunk(&mut app, 0);
+
+        app.handle_key(key(KeyCode::Char('u'))); // rejeitar
+
+        // Achou o buffer aberto (`já_aberto`): não abriu outro buffer
+        // (além do de revisão), e não salvou sozinho — o disco
+        // continua exatamente como a IA deixou.
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "linha editada pela ia\n",
+            "rejeitar com o buffer já aberto não deveria ter salvado no disco"
+        );
+
+        let index = app
+            .find_buffer_by_key(&path.to_string_lossy())
+            .expect("o buffer deveria continuar aberto");
+        assert_eq!(
+            app.buffers.len(),
+            buffer_count_before + 1,
+            "só o buffer de revisão deveria ter sido acrescentado, nenhum outro pro arquivo"
+        );
+        assert!(
+            app.buffers[index]
+                .document
+                .full_text()
+                .starts_with("linha original\n"),
+            "o trecho da ia deveria ter sido desfeito no buffer"
+        );
+        assert!(
+            app.buffers[index].document.is_modified(),
+            "a rejeição deveria ter ficado só em memória, não salva — o buffer aberto \
+             continua desfazível (u fora da revisão), como já documentado"
         );
     }
 
