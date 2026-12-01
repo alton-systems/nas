@@ -711,6 +711,20 @@ Melhor descobrir com o benchmark se este caminho (registro + MCP)
 vale a pena *antes* de pagar o custo do núcleo em segundo plano, não
 depois.
 
+**A fase 3 termina no ponto de decisão, abaixo — atualização pela ADR
+0009.** A bateria que decide (§7, `docs/benchmark-fase3.md` §12) não
+passou em nenhum dos dois critérios fixados (B×A +64,7%, C×A +21,9%,
+contra os limites de 25%/10%), com sucesso equivalente nos três
+cenários e zero uso do `nas-mcp` no cenário C em quatro baterias — o
+pivô que este próprio §7 previa pra esse desfecho. A próxima etapa do
+roadmap não é mais nenhuma das de baixo: é **observação de agentes**
+(ADR 0009) — o nas deixa de mediar a edição da IA e passa a observar
+o que ela já faz com as próprias ferramentas, por hooks. `3h`, `3b` e
+`3g`, que ainda não tinham PR quando a decisão foi tomada, são
+reavaliadas à luz disso (nota em cada uma, abaixo); nenhuma delas é
+cancelada por esta atualização — a ADR 0009 só registra qual delas
+continua tendo motivo pra existir e qual perde a urgência.
+
 - **3a** (pronta) — `nas-commands`: `Effect`, `CommandSpec`/
   `Registry`, `schemars` para o esquema, os comandos do registro
   (§1/§3) chamando direto um `Document`/`Journal` em processo (sem
@@ -918,6 +932,15 @@ depois.
   notas** — ambos fora da fase 3 e sem ADR própria ainda — só entram
   no roadmap depois deste ponto, nunca antes: nenhum dos dois ajuda a
   responder a pergunta que o benchmark faz.
+
+  **Decisão tomada: pivô (ADR 0009).** Nenhum dos dois critérios do
+  §7 passou (B×A +64,7%, C×A +21,9%). O nas deixa de perseguir ser um
+  editor de propósito geral competitivo em eficiência de edição —
+  exatamente o desfecho que este §7 já previa pra este caso — e passa
+  a focar em histórico e supervisão sobre o que a IA já faz direto
+  (observação via hooks, ADR 0009), com o `nas-mcp` (3c-3e)
+  preservado como capacidade opcional, desligada por padrão, em vez
+  de removido.
 - **3h** (registrada; não implementada) — atualizar `rmcp` pra `1.x`
   (ou a versão corrente, se for mais nova) e implementar a parte (b)
   que a etapa 3d deixou de fora (§5): a pergunta de aprovação por
@@ -938,6 +961,15 @@ depois.
   ou em paralelo; a posição só reflete que `decisão`/`3f` já precisam
   ter acontecido primeiro. Rastreada também na issue #32 (rótulo
   `ideia`), pra não depender só deste texto pra não ser esquecida.
+
+  **Reavaliada pela ADR 0009: continua adiada, não cancelada.**
+  `elicitation` só paga a migração de major version do `rmcp` se o
+  `nas-mcp` for de fato usado em volume — e a bateria completa (quatro
+  configurações, §7) mediu zero uso dele no cenário em que era
+  opcional. Investir nessa migração antes de ter uso real que a
+  justifique seria o mesmo erro que o Lisp embutido adiado pela ADR
+  0006 original (Contexto, acima). Revisitar se o uso do `nas-mcp`
+  opcional (ADR 0009 §3) crescer na prática.
 - **3b** — núcleo em segundo plano: `nas --daemon`, o socket por
   projeto em `$XDG_RUNTIME_DIR` (0600), o protocolo mínimo, múltiplos
   clientes, autostart/encerramento por inatividade/recuperação de
@@ -949,12 +981,30 @@ depois.
   bloqueante com tempo limite, echo area do `nas-term` com "uma
   vez"/"sempre na sessão" — que 3d não entregou porque dependia
   justamente desta conexão `nas-term`↔núcleo não existir ainda.
+
+  **Reavaliada pela ADR 0009: perde a urgência.** A única razão pra
+  pagar o custo deste núcleo (processo novo, protocolo entre
+  processos, autostart, remapeamento de cursor) era o `nas-mcp`
+  precisar de buffer compartilhado com um `nas-term` aberto no mesmo
+  arquivo — e o `nas-mcp` deixou de ser o caminho principal de edição
+  (ADR 0009 §1-§3), sem uso medido que peça essa sincronização ao
+  vivo. Fica registrada como ideia futura, não como próxima etapa —
+  revisitar só se o uso do `nas-mcp` opcional crescer o bastante pra a
+  falta de buffer compartilhado doer na prática.
 - **3g** — unificação do despacho de comandos (§1): depois que as
   etapas acima provarem o formato do registro na prática, decidir e
   implementar como `nas-keys` passa a resolver (pelo menos parte das)
   suas ações através de `nas-commands`, em vez de despachar pra
   `machine.rs`/`App::apply_action` direto — detalhada quando chegar
   lá, não nesta ADR.
+
+  **Reavaliada pela ADR 0009: continua fazendo sentido, sem relação
+  com o benchmark.** É um refactor interno — consistência do próprio
+  despacho de comandos do nas, que a paleta de comandos e a revisão
+  (ADR 0008) já usam através do registro — motivado por manutenção,
+  não pelo uso de IA. Não é bloqueada nem motivada pela decisão desta
+  ADR; nenhuma reavaliação de fundo, só o registro de que ela não
+  depende do que aconteceu com o `nas-mcp`.
 
 ACP (§4) fica de fora desta lista de propósito.
 
