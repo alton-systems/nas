@@ -377,6 +377,56 @@ Em `Espaço`, no líder, `p` é livre pra isto: diferente do `p`
 sozinho em `[visual]` (reservado pra "dentro de"/"em volta de", §6),
 o namespace do líder é independente, e nada mais usa essa letra ali.
 
+**A mesma paleta também é a linha de comando**
+(docs/decisions/0013-linha-de-comando.md) — como o minibuffer do
+Emacs: um lugar só pra descobrir (a busca de cima) e pra digitar
+direto. Só os comandos que já tinham um prompt próprio antes disto
+existir pedem argumento assim: `goto-line` (ir para uma linha),
+`checkpoint-new` (criar um checkpoint, pelo nome), `checkpoint-restore`
+(restaurar, pelo nome ou trecho dele) e `search` (buscar um texto).
+Os comandos do registro de IA (`nas-commands` — `edit`, `open_file`,
+`search` da ferramenta, não o `search` daqui...) nunca aparecem na
+linha de comando: os argumentos deles são pensados pra um agente, não
+pra quem digita.
+
+Digitar o nome exato de um desses quatro comandos seguido de um
+espaço entra em **modo de argumentos**: a lista desaparece, e a linha
+passa a mostrar `comando argumento`, com uma segunda linha logo
+abaixo (a mesma área que mostraria o resto da dica which-key) com a
+assinatura — nome e tipo do argumento (ex.: "linha: número"). `Tab`,
+nesse modo, completa pelo tipo: só `checkpoint` tem de onde completar
+hoje (cicla pelos nomes de checkpoint que batem com o que já foi
+digitado); número e texto livre não têm nada pra completar. `Enter`
+valida e executa — um argumento inválido (ex.: `goto-line` com um
+texto que não é número) mostra o erro na mesma linha, **sem fechar a
+paleta**, pra corrigir ali mesmo; `Esc` fecha sem executar nada, como
+sempre.
+
+Ainda na busca por nome (lista visível, antes do espaço), `Tab`
+completa o nome **selecionado** e já entra em modo de argumentos
+direto, se ele pedir algum — não precisa terminar de digitar o nome
+nem apertar espaço à mão (`"goto"` + `Tab` já entra em modo de
+argumentos pra `goto-line`).
+
+`↑`/`↓` significam coisas diferentes nos dois modos, sem conflito:
+na busca por nome (lista visível), continuam movendo a seleção; no
+modo de argumentos (sem lista), navegam um **histórico persistido**
+das linhas já executadas neste projeto (mais recente primeiro — o
+mesmo princípio de `recent_files.json`, docs/config.md), como o
+histórico de um shell.
+
+**Apelidos** — `[aliases]` em `keymap.toml` (docs/config.md) — são
+sinônimos curtos pra achar/digitar um comando (ex.: `w` pra `save`):
+entram na mesma busca aproximada (por nome, descrição **e**
+apelido), e a lista mostra os dois juntos ("salvar  ·  w"), nunca o
+apelido no lugar do nome real — que é sempre o que a paleta grava no
+histórico e o que de fato executa.
+
+O prefixo `"("` fica reservado pra avaliar expressões, quando o Steel
+existir (docs/decisions/0007-configuracao-em-camadas.md §6); por
+enquanto, digitá-lo na paleta só mostra "avaliar expressões chega com
+o Steel" na echo area, sem entrar na busca nem no argumento.
+
 ### 5.10 Estado `Review` — o modo de revisão
 
 Primeiro estado além de Insert/Visual/Sequential (§2/§5.4) — um

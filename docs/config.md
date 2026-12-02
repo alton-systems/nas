@@ -163,6 +163,43 @@ prefixo) precisa existir. Um comando inexistente:
 /home/alguem/.config/nas/keymap.toml: ação desconhecida no keymap: "voar"
 ```
 
+Dois nomes de ação descontinuados ainda são aceitos, por
+compatibilidade — `prompt-goto-line`/`prompt-search`, renomeados pra
+`goto-line`/`search` (docs/decisions/0013-linha-de-comando.md) — mas
+`nas --check-config` (e a abertura normal) avisa, sem recusar:
+
+```
+/home/alguem/.config/nas/keymap.toml: nome antigo "prompt-goto-line", use "goto-line"
+```
+
+### Apelidos (`[aliases]`)
+
+A linha de comando da paleta (docs/decisions/0013-linha-de-comando.md,
+docs/keys.md §5.9) aceita apelidos — sinônimos curtos pra buscar e
+digitar um nome de comando. Vazio por padrão: nenhum apelido vem
+embutido, só o que você definir aqui.
+
+```toml
+[aliases]
+w = "save"   # digitar "w" na linha de comando acha/executa "save"
+```
+
+**Um apelido nunca substitui o nome** — é só mais um jeito de achar o
+mesmo comando. A paleta sempre mostra e grava o nome real
+(`"save"`), com o(s) apelido(s) ao lado (`"salvar  ·  w"`), nunca o
+apelido no lugar dele; se você quer mesmo trocar como um comando
+aparece, é porque o nome em si tem um problema — como `prompt-goto-
+line`/`prompt-search`, renomeados pra `goto-line`/`search` na própria
+ADR 0013, não escondidos atrás de um apelido.
+
+O nome do apelido não pode coincidir com um nome de comando que já
+existe (ficaria ambíguo); o alvo precisa ser um nome que exista.
+Removido com `chave = false`, como qualquer outro atalho:
+
+```
+/home/alguem/.config/nas/keymap.toml: [aliases] não pode usar "search": já é o nome de um comando existente
+```
+
 ### Exemplo
 
 ```toml
@@ -173,6 +210,9 @@ z = "move-left"      # e liga no lugar dele
 
 [system_prefixes.tempo]
 m = false            # desliga Ctrl+t m (histórico de mensagens)
+
+[aliases]
+w = "save"           # "w" na linha de comando acha/executa "save"
 ```
 
 ## `theme.toml`
