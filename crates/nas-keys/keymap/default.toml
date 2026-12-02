@@ -39,6 +39,10 @@
 # prefixo/objeto/comando de sistema, usada pelas dicas que o nas-term
 # mostra na barra de status enquanto um verbo, prefixo ou unidade está
 # pendente.
+#
+# [aliases] (docs/decisions/0013-linha-de-comando.md) dá um apelido —
+# sinônimo pra buscar/digitar na linha de comando, nunca um nome que
+# substitui o original — a um nome de [commands].
 
 [insert]
 "M-SPC" = "enter-visual"
@@ -88,7 +92,7 @@ SPC = { prefix = "leader" }
 
 [prefixes.go]
 g = "move-buffer-start"
-l = "prompt-goto-line"
+l = "goto-line"
 # "h" ("ir até o trecho atual") compõe o prefixo "ir para" com o
 # radical "trecho" (docs/decisions/0008-modo-de-revisao.md §4) — sem
 # efeito fora da revisão, que é a única tabela onde "trecho" existe
@@ -122,7 +126,7 @@ l = "file-backward"
 
 [prefixes.leader]
 SPC = "enter-sequential"
-f = "prompt-search"
+f = "search"
 p = "open-command-palette"
 # "r" (substituir) e "h" (ajuda) ficam de fora por ora: substituir
 # precisa de um fluxo interativo de confirmação por ocorrência que
@@ -181,8 +185,8 @@ start-selection = "marcar seleção"
 select-all = "selecionar tudo"
 paste = "colar"
 repeat = "repetir o último comando que alterou o texto"
-prompt-search = "buscar"
-prompt-goto-line = "ir para uma linha"
+search = "buscar"
+goto-line = "ir para uma linha"
 enter-insert = "entrar no modo de inserção"
 enter-visual = "entrar no modo visual"
 enter-sequential = "modo sequencial"
@@ -239,3 +243,12 @@ file-forward = "até o próximo arquivo"
 file-backward = "até o arquivo anterior"
 goto-hunk = "ir até o trecho atual"
 toggle-wrap = "ligar/desligar a quebra de linha visual"
+
+# Apelidos pra linha de comando (docs/decisions/0013-linha-de-
+# comando.md) — apelido → nome de comando real, do [commands] acima.
+# Vazio por padrão: nenhum apelido vem embutido, só o que o usuário
+# definir no próprio keymap.toml. Um apelido é um sinônimo pra buscar
+# e digitar — nunca substitui o nome que a paleta mostra (ela mostra
+# os dois, "nome · apelido"), e o nome dele não pode coincidir com um
+# nome de comando que já existe.
+[aliases]

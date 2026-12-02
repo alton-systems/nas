@@ -344,8 +344,14 @@ impl Action {
             Action::MoveParagraphForward => "move-paragraph-forward",
             Action::MoveParagraphBackward => "move-paragraph-backward",
             Action::Undo => "undo",
-            Action::PromptSearch => "prompt-search",
-            Action::PromptGotoLine => "prompt-goto-line",
+            // Nomes "search"/"goto-line", não "prompt-*" — o prefixo
+            // descrevia a implementação da tecla (abre um prompt),
+            // não o que quem digita o nome na linha de comando quer
+            // dizer (docs/decisions/0013-linha-de-comando.md). O nome
+            // antigo continua aceito em `parse_action`, só não é mais
+            // o que `Keymap::catalog` mostra/aceita por aqui.
+            Action::PromptSearch => "search",
+            Action::PromptGotoLine => "goto-line",
             Action::StartSelection => "start-selection",
             Action::SelectAll => "select-all",
             Action::Paste => "paste",
@@ -487,6 +493,12 @@ pub struct CatalogEntry {
     /// `Binding` nem uma `SystemAction` nomeada; só fazem sentido como
     /// o complemento de um verbo já pendente.
     pub target: Option<CommandTarget>,
+    /// Apelidos de `[aliases]` que apontam pra `name` (docs/decisions/
+    /// 0013-linha-de-comando.md), ordenados — sinônimo pra buscar e
+    /// digitar na linha de comando; a paleta mostra os dois, nunca o
+    /// apelido no lugar do nome. Vazio pro comum: a maioria dos
+    /// comandos não tem apelido nenhum.
+    pub aliases: Vec<String>,
 }
 
 /// O que executar quando um comando do catálogo não tem tecla
@@ -641,6 +653,13 @@ impl Machine {
     /// Comandos globais (`[visual]`, classe sistema, `[prefixes.go]`
     /// — incluindo `goto-hunk`) continuam aparecendo em qualquer
     /// estado, como antes.
+    /// Resolve um apelido de `[aliases]` (docs/decisions/0013-linha-
+    /// de-comando.md) pro nome real do comando — devolve `typed` sem
+    /// mudança se não for um apelido conhecido.
+    pub fn resolve_command_alias<'a>(&'a self, typed: &'a str) -> &'a str {
+        self.keymap.resolve_alias(typed)
+    }
+
     pub fn command_catalog(&self) -> Vec<CatalogEntry> {
         self.keymap
             .catalog(self.state)

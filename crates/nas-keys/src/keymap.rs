@@ -29,6 +29,12 @@ pub enum KeymapError {
     InvalidKey(String),
     UnknownAction(String),
     UnknownObject(String),
+    /// `[aliases]` (docs/decisions/0013-linha-de-comando.md) aponta
+    /// pra um nome que não existe em `[commands]`.
+    UnknownCommand(String),
+    /// A chave de `[aliases]` já é um nome de comando existente —
+    /// deixaria o nome ambíguo (o comando de verdade, ou o apelido?).
+    AliasShadowsCommand(String),
 }
 
 impl fmt::Display for KeymapError {
@@ -39,6 +45,18 @@ impl fmt::Display for KeymapError {
             KeymapError::UnknownAction(name) => write!(f, "ação desconhecida no keymap: {name:?}"),
             KeymapError::UnknownObject(name) => {
                 write!(f, "objeto desconhecido no keymap: {name:?}")
+            }
+            KeymapError::UnknownCommand(name) => {
+                write!(
+                    f,
+                    "[aliases] aponta pra um comando que não existe: {name:?}"
+                )
+            }
+            KeymapError::AliasShadowsCommand(name) => {
+                write!(
+                    f,
+                    "[aliases] não pode usar {name:?}: já é o nome de um comando existente"
+                )
             }
         }
     }
@@ -110,6 +128,11 @@ pub struct Keymap {
     objects_hunk: HashMap<Key, Object>,
     objects_file: HashMap<Key, Object>,
     commands: HashMap<String, String>,
+    /// `[aliases]` (docs/decisions/0013-linha-de-comando.md): apelido
+    /// → nome real, em `commands`. Sinônimo pra buscar/digitar na
+    /// linha de comando — nunca substitui o nome, que a paleta sempre
+    /// mostra junto (`Keymap::catalog`, `CatalogEntry::aliases`).
+    aliases: HashMap<String, String>,
     system: HashMap<Key, SystemAction>,
     /// Teclas de `[system]` que entram num prefixo nomeado (`Ctrl+t`
     /// → `"tempo"`) em vez de resolver direto pra uma `SystemAction` —
@@ -416,9 +439,32 @@ impl Keymap {
                     ctrl,
                     destructive,
                     target: command_target(name),
+                    aliases: self.aliases_for(name),
                 }
             })
             .collect()
+    }
+
+    /// Resolve um apelido de `[aliases]` pro nome real — devolve
+    /// `typed` sem mudança se não for um apelido conhecido (inclusive
+    /// se já for o próprio nome real). Usado pela linha de comando
+    /// (`nas-term`) antes de decidir se um texto digitado entra em
+    /// modo de argumentos — nunca precisa saber se era apelido ou não.
+    pub(crate) fn resolve_alias<'a>(&'a self, typed: &'a str) -> &'a str {
+        self.aliases.get(typed).map_or(typed, String::as_str)
+    }
+
+    /// Os apelidos de `[aliases]` que apontam pra `name`, ordenados —
+    /// usado por `catalog` pra preencher `CatalogEntry::aliases`.
+    fn aliases_for(&self, name: &str) -> Vec<String> {
+        let mut found: Vec<&String> = self
+            .aliases
+            .iter()
+            .filter(|(_, target)| target.as_str() == name)
+            .map(|(alias, _)| alias)
+            .collect();
+        found.sort();
+        found.into_iter().cloned().collect()
     }
 }
 
@@ -670,6 +716,8 @@ struct RawKeymap {
     #[serde(default)]
     commands: HashMap<String, String>,
     #[serde(default)]
+    aliases: HashMap<String, String>,
+    #[serde(default)]
     system: HashMap<String, RawSystemBinding>,
     /// A ordem das chaves dentro de cada `IndexMap` é a ordem em que
     /// apareceram no TOML — preservada de propósito (ver
@@ -700,6 +748,7 @@ impl RawKeymap {
         let visual = resolve_bindings(self.visual)?;
         let (objects_horizontal, objects_vertical) = derive_movement_objects(&visual);
         let (system, system_prefix_keys) = resolve_system(self.system)?;
+        validate_aliases(&self.aliases, &self.commands)?;
         Ok(Keymap {
             insert: resolve_bindings(self.insert)?,
             visual,
@@ -717,11 +766,34 @@ impl RawKeymap {
             objects_hunk: resolve_objects(self.objects.hunk)?,
             objects_file: resolve_objects(self.objects.file)?,
             commands: self.commands,
+            aliases: self.aliases,
             system,
             system_prefix_keys,
             system_prefixes: resolve_system_prefixes(self.system_prefixes)?,
         })
     }
+}
+
+/// `[aliases]` (docs/decisions/0013-linha-de-comando.md): cada chave
+/// não pode já ser um nome de `[commands]` (ficaria ambíguo — o
+/// comando de verdade, ou o apelido?), e cada valor precisa apontar
+/// pra um nome que exista ali. `commands` é a fonte de nomes válidos
+/// porque todo comando real tem uma descrição (docs/keys.md regra 7,
+/// "tudo é um comando com nome e descrição") — não há outra lista de
+/// "nomes que existem" pra comparar.
+fn validate_aliases(
+    aliases: &HashMap<String, String>,
+    commands: &HashMap<String, String>,
+) -> Result<(), KeymapError> {
+    for (alias, target) in aliases {
+        if commands.contains_key(alias) {
+            return Err(KeymapError::AliasShadowsCommand(alias.clone()));
+        }
+        if !commands.contains_key(target) {
+            return Err(KeymapError::UnknownCommand(target.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Deriva os objetos horizontais e verticais direto das ações já
@@ -913,6 +985,13 @@ fn parse_action(name: &str) -> Result<Action, KeymapError> {
         "move-buffer-start" => Action::MoveBufferStart,
         "move-buffer-end" => Action::MoveBufferEnd,
         "undo" => Action::Undo,
+        "search" => Action::PromptSearch,
+        "goto-line" => Action::PromptGotoLine,
+        // Nomes descontinuados (docs/decisions/0013-linha-de-
+        // comando.md) — continuam resolvendo, pra não quebrar um
+        // `keymap.toml` já escrito; `keymap_layer::load_keymap` avisa
+        // (não erro) quando um dos dois aparece no arquivo do
+        // usuário.
         "prompt-search" => Action::PromptSearch,
         "prompt-goto-line" => Action::PromptGotoLine,
         "start-selection" => Action::StartSelection,
@@ -1142,7 +1221,7 @@ z = "move-right"
         assert_eq!(word.keys, vec![Key::char('w')]);
 
         // "g l" resolvido recursivamente através do prefixo "go".
-        let goto_line = find("prompt-goto-line").expect("prompt-goto-line no catálogo");
+        let goto_line = find("goto-line").expect("goto-line no catálogo");
         assert_eq!(goto_line.keys, vec![Key::char('g'), Key::char('l')]);
 
         // unidade sozinha + direção: "w ;" alcança move-word-forward,
@@ -1308,5 +1387,51 @@ z = "move-right"
             keymap.system_prefix_action("outro-prefixo", &Key::char('n')),
             None
         );
+    }
+
+    #[test]
+    fn nome_antigo_de_prompt_resolve_pro_mesmo_action_que_o_novo() {
+        assert_eq!(
+            parse_action("goto-line").unwrap(),
+            parse_action("prompt-goto-line").unwrap()
+        );
+        assert_eq!(
+            parse_action("search").unwrap(),
+            parse_action("prompt-search").unwrap()
+        );
+    }
+
+    // `DEFAULT_TOML` já termina com `[aliases]` (vazia) — acrescentar
+    // linhas direto no fim do fonte preenche essa mesma tabela, sem
+    // reabrir a seção (TOML recusa declarar `[aliases]` duas vezes).
+    fn default_toml_com_alias(alias: &str, alvo: &str) -> String {
+        format!("{DEFAULT_TOML}\n{alias} = \"{alvo}\"\n")
+    }
+
+    #[test]
+    fn aliases_resolve_remove_com_false_e_recusa_alvo_inexistente() {
+        let keymap = Keymap::from_toml_str(&default_toml_com_alias("w", "save")).unwrap();
+        assert_eq!(keymap.resolve_alias("w"), "save");
+        assert_eq!(keymap.resolve_alias("save"), "save");
+        assert_eq!(keymap.resolve_alias("inexistente"), "inexistente");
+
+        let err = Keymap::from_toml_str(&default_toml_com_alias("w", "voar")).unwrap_err();
+        assert!(matches!(err, KeymapError::UnknownCommand(ref name) if name == "voar"));
+    }
+
+    #[test]
+    fn alias_nao_pode_coincidir_com_nome_de_comando_existente() {
+        let err = Keymap::from_toml_str(&default_toml_com_alias("search", "save")).unwrap_err();
+        assert!(matches!(err, KeymapError::AliasShadowsCommand(ref name) if name == "search"));
+    }
+
+    #[test]
+    fn catalog_entry_carrega_os_apelidos_do_nome_real() {
+        let keymap = Keymap::from_toml_str(&default_toml_com_alias("w", "save")).unwrap();
+        let catalog = keymap.catalog(ModalState::Visual);
+        let save = catalog.iter().find(|entry| entry.name == "save").unwrap();
+        assert_eq!(save.aliases, vec!["w".to_string()]);
+        let quit = catalog.iter().find(|entry| entry.name == "quit").unwrap();
+        assert!(quit.aliases.is_empty());
     }
 }
