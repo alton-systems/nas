@@ -127,10 +127,14 @@ nunca competem pela mesma tecla ao mesmo tempo.
 
 Avaliar expressões Lisp/Steel dentro da linha de comando é natural
 pro dia que o Steel existir (ADR 0007 §6), mas não cabe nesta etapa.
-`"("` fica reservado: digitá-lo na paleta só mostra "avaliar
-expressões chega com o Steel" na echo area, sem efeito algum —
-nenhum comando novo nasce dependendo de uma sintaxe que ainda não
-existe.
+`"("` fica reservado só como **primeiro caractere da linha, com a
+paleta ainda vazia** — onde uma expressão Steel começaria: digitá-lo
+nesse ponto só mostra "avaliar expressões chega com o Steel" na echo
+area, sem entrar na busca. No meio do nome já digitado, ou dentro de
+um argumento (modo de argumentos, §1), `"("` é um caractere comum —
+buscar `"fn foo("` ou nomear um checkpoint `"antes (v2)"` precisam
+continuar funcionando; a reserva não pode confiscar o caractere pra
+qualquer uso, só o único ponto em que ele teria outro significado.
 
 ## Consequências
 

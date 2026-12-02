@@ -423,9 +423,13 @@ apelido no lugar do nome real — que é sempre o que a paleta grava no
 histórico e o que de fato executa.
 
 O prefixo `"("` fica reservado pra avaliar expressões, quando o Steel
-existir (docs/decisions/0007-configuracao-em-camadas.md §6); por
-enquanto, digitá-lo na paleta só mostra "avaliar expressões chega com
-o Steel" na echo area, sem entrar na busca nem no argumento.
+existir (docs/decisions/0007-configuracao-em-camadas.md §6) — só como
+**primeiro caractere, com a paleta ainda vazia** (onde uma expressão
+Steel começaria); por enquanto, digitá-lo nesse ponto só mostra
+"avaliar expressões chega com o Steel" na echo area, sem entrar na
+busca. No meio de um nome já digitado, ou dentro de um argumento, é
+um caractere comum — buscar `"fn foo("` ou nomear um checkpoint
+`"antes (v2)"` funcionam normalmente.
 
 ### 5.10 Estado `Review` — o modo de revisão
 
