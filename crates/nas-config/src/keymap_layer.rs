@@ -18,24 +18,85 @@ fn is_removal(value: &toml::Value) -> bool {
     matches!(value, toml::Value::Boolean(false))
 }
 
+/// Nome antigo de ação → nome novo (docs/decisions/0013-linha-de-
+/// comando.md) — os dois continuam resolvendo em
+/// `nas_keys::parse_action`; isto é só pro aviso de
+/// `legacy_action_warnings`, nada que afete o keymap resolvido.
+const LEGACY_ACTION_NAMES: &[(&str, &str)] = &[
+    ("prompt-goto-line", "goto-line"),
+    ("prompt-search", "search"),
+];
+
+/// Avisa (nunca erro) quando o `keymap.toml` do *usuário* ainda usa
+/// um nome antigo de ação — varre todo valor-folha de `user_value`
+/// (antes do merge com o padrão, que não usa mais o nome antigo)
+/// procurando uma string igual a uma das duas chaves de
+/// `LEGACY_ACTION_NAMES`. Um nome que aparece em mais de uma tecla
+/// gera um aviso só.
+fn legacy_action_warnings(file: &Path, user_value: &toml::Value) -> Vec<ConfigError> {
+    let mut found = Vec::new();
+    collect_legacy_names(user_value, &mut found);
+    found.sort_unstable();
+    found.dedup();
+
+    found
+        .into_iter()
+        .map(|old| {
+            let new = LEGACY_ACTION_NAMES
+                .iter()
+                .find(|(candidate, _)| *candidate == old)
+                .map(|(_, new)| *new)
+                .expect("old só vem de LEGACY_ACTION_NAMES");
+            ConfigError::new(file, format!("nome antigo {old:?}, use {new:?}"))
+        })
+        .collect()
+}
+
+fn collect_legacy_names<'a>(value: &'a toml::Value, found: &mut Vec<&'a str>) {
+    match value {
+        toml::Value::String(s) if LEGACY_ACTION_NAMES.iter().any(|(old, _)| old == s) => {
+            found.push(s.as_str());
+        }
+        toml::Value::Table(table) => {
+            for v in table.values() {
+                collect_legacy_names(v, found);
+            }
+        }
+        toml::Value::Array(items) => {
+            for v in items {
+                collect_legacy_names(v, found);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Sem `keymap.toml` de usuário, o keymap é exatamente o padrão —
-/// `None` é o caso comum (a maioria não tem o arquivo).
-pub(crate) fn load_keymap(file: &Path, user_source: Option<&str>) -> Result<Keymap, ConfigError> {
+/// `None` é o caso comum (a maioria não tem o arquivo). O segundo
+/// elemento do retorno são os avisos de nome antigo (acima) — nunca
+/// fatais, mesma forma que `theme::load_theme`.
+pub(crate) fn load_keymap(
+    file: &Path,
+    user_source: Option<&str>,
+) -> Result<(Keymap, Vec<ConfigError>), ConfigError> {
     let Some(user_source) = user_source else {
-        return Ok(Keymap::default_keymap());
+        return Ok((Keymap::default_keymap(), Vec::new()));
     };
 
     let default_value: toml::Value = toml::from_str(nas_keys::DEFAULT_TOML)
         .expect("keymap/default.toml embutido deveria ser válido");
     let user_value: toml::Value = toml::from_str(user_source)
         .map_err(|err| ConfigError::new(file, format!("TOML inválido: {err}")))?;
+    let warnings = legacy_action_warnings(file, &user_value);
 
     let merged = merge_root(default_value, user_value);
     let merged_source = toml::to_string(&merged).map_err(|err| {
         ConfigError::new(file, format!("erro interno ao combinar o keymap: {err}"))
     })?;
 
-    Keymap::from_toml_str(&merged_source).map_err(|err| ConfigError::new(file, err.to_string()))
+    let keymap = Keymap::from_toml_str(&merged_source)
+        .map_err(|err| ConfigError::new(file, err.to_string()))?;
+    Ok((keymap, warnings))
 }
 
 /// Mescla a raiz do keymap — conhece as seções de
@@ -126,13 +187,14 @@ mod tests {
 
     #[test]
     fn sem_arquivo_de_usuario_e_exatamente_o_padrao() {
-        let keymap = load_keymap(&file(), None).expect("deveria carregar");
+        let (keymap, warnings) = load_keymap(&file(), None).expect("deveria carregar");
         assert_eq!(keymap, Keymap::default_keymap());
+        assert!(warnings.is_empty());
     }
 
     #[test]
     fn sobrescreve_um_atalho_existente() {
-        let keymap =
+        let (keymap, _) =
             load_keymap(&file(), Some("[visual]\nj = \"move-right\"\n")).expect("deveria carregar");
         assert_eq!(
             keymap.visual.get(&Key::char('j')),
@@ -145,7 +207,8 @@ mod tests {
         let padrao = Keymap::default_keymap();
         assert!(padrao.visual.contains_key(&Key::char('j')));
 
-        let keymap = load_keymap(&file(), Some("[visual]\nj = false\n")).expect("deveria carregar");
+        let (keymap, _) =
+            load_keymap(&file(), Some("[visual]\nj = false\n")).expect("deveria carregar");
         assert!(!keymap.visual.contains_key(&Key::char('j')));
         // o resto do padrão continua intacto.
         assert!(keymap.visual.contains_key(&Key::char('k')));
@@ -153,7 +216,7 @@ mod tests {
 
     #[test]
     fn remove_e_sobrescreve_ao_mesmo_tempo() {
-        let keymap = load_keymap(&file(), Some("[visual]\nj = false\nz = \"move-right\"\n"))
+        let (keymap, _) = load_keymap(&file(), Some("[visual]\nj = false\nz = \"move-right\"\n"))
             .expect("deveria carregar");
         assert!(!keymap.visual.contains_key(&Key::char('j')));
         assert_eq!(
@@ -169,13 +232,25 @@ mod tests {
     }
 
     #[test]
+    fn nome_antigo_de_acao_gera_aviso_mas_nao_erro() {
+        let (_, warnings) = load_keymap(&file(), Some("[visual]\nl = \"prompt-goto-line\"\n"))
+            .expect("nome antigo continua resolvendo");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("use \"goto-line\""));
+
+        let (_, warnings) =
+            load_keymap(&file(), Some("[visual]\nl = \"goto-line\"\n")).expect("deveria carregar");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
     fn comando_sem_atalho_depois_de_remover_a_unica_tecla_continua_na_paleta() {
         // "[system_prefixes.tempo] z = false" — exatamente como um
         // usuário removeria a única tecla de "history-delete" em
         // keymap.toml (ADR/docs/config.md). A paleta de comandos
         // (nas-term) ainda deveria listar o comando, sem atalho, e
         // conseguir executá-lo direto (ver `CatalogEntry::target`).
-        let keymap = load_keymap(&file(), Some("[system_prefixes.tempo]\nz = false\n"))
+        let (keymap, _) = load_keymap(&file(), Some("[system_prefixes.tempo]\nz = false\n"))
             .expect("deveria carregar");
 
         let mut machine = nas_keys::Machine::new();
@@ -198,7 +273,7 @@ mod tests {
 
     #[test]
     fn remove_dentro_de_um_prefixo_aninhado() {
-        let keymap =
+        let (keymap, _) =
             load_keymap(&file(), Some("[prefixes.go]\ng = false\n")).expect("deveria carregar");
         let go = keymap.prefixes.get("go").expect("prefixo go");
         assert!(!go.contains_key(&Key::char('g')));
@@ -215,7 +290,7 @@ mod tests {
             Some(&Binding::Prefix("go".to_string()))
         );
 
-        let keymap = load_keymap(&file(), Some("[visual]\ng = { verb = \"delete\" }\n"))
+        let (keymap, _) = load_keymap(&file(), Some("[visual]\ng = { verb = \"delete\" }\n"))
             .expect("deveria carregar");
         assert_eq!(
             keymap.visual.get(&Key::char('g')),

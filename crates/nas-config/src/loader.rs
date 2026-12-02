@@ -104,7 +104,10 @@ pub fn load(
         .clone()
         .unwrap_or_else(|| Path::new("keymap.toml").to_path_buf());
     let keymap = match keymap_layer::load_keymap(&keymap_file, user_keymap_source.as_deref()) {
-        Ok(keymap) => Some(keymap),
+        Ok((keymap, keymap_warnings)) => {
+            warnings.extend(keymap_warnings);
+            Some(keymap)
+        }
         Err(err) => {
             fatal_errors.push(err);
             None
