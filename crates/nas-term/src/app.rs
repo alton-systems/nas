@@ -1481,12 +1481,22 @@ impl App {
             }
             // "(" fica reservado pra avaliar expressões quando o
             // Steel existir (docs/decisions/0013-linha-de-comando.md
-            // §7) — por ora, só avisa, em qualquer modo, sem entrar
-            // na busca nem no argumento.
+            // §7) — só no **primeiro** caractere da linha, com a
+            // paleta ainda vazia (onde uma expressão Steel
+            // começaria): por ora, só avisa, sem entrar na busca. No
+            // meio do nome ou de um argumento já em andamento, "("
+            // é um caractere normal — cai no braço geral abaixo (ex.:
+            // buscar "fn foo(" ou nomear um checkpoint "antes (v2)"
+            // continuam funcionando).
             KeyCode::Char('(')
                 if !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && self
+                        .palette
+                        .as_ref()
+                        .is_some_and(|palette| palette.query.is_empty())
+                    && !in_arguments =>
             {
                 self.set_status_message("avaliar expressões chega com o Steel".to_string());
             }
@@ -4581,6 +4591,53 @@ mod tests {
         assert_eq!(
             app.status_message.as_deref(),
             Some("Número de linha inválido.")
+        );
+    }
+
+    /// "(" fica reservado só como primeiro caractere, com a paleta
+    /// ainda vazia (docs/decisions/0013-linha-de-comando.md §6) — nem
+    /// no meio de um nome já digitado, nem dentro de um argumento.
+    #[test]
+    fn parenteses_no_primeiro_caractere_da_paleta_vazia_avisa_sem_entrar_na_busca() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(shift_key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('(')));
+
+        assert_eq!(app.palette.as_ref().unwrap().query, "");
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("avaliar expressões chega com o Steel")
+        );
+    }
+
+    #[test]
+    fn parenteses_no_meio_do_nome_e_um_caractere_normal_da_busca() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(shift_key(KeyCode::Char(' ')));
+        type_str(&mut app, "go");
+        app.handle_key(key(KeyCode::Char('(')));
+
+        assert_eq!(app.palette.as_ref().unwrap().query, "go(");
+        assert_ne!(
+            app.status_message.as_deref(),
+            Some("avaliar expressões chega com o Steel")
+        );
+    }
+
+    #[test]
+    fn parenteses_dentro_de_um_argumento_e_um_caractere_normal() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(shift_key(KeyCode::Char(' ')));
+        type_str(&mut app, "checkpoint-new ");
+        type_str(&mut app, "antes (v2)");
+
+        assert_eq!(
+            app.palette.as_ref().and_then(Palette::argument_state),
+            Some(("checkpoint-new", "antes (v2)"))
+        );
+        assert_ne!(
+            app.status_message.as_deref(),
+            Some("avaliar expressões chega com o Steel")
         );
     }
 
