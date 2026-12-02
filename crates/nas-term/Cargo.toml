@@ -13,6 +13,7 @@ path = "src/main.rs"
 arboard = { version = "3.7.0", default-features = false }
 base64 = "0.23.1"
 ignore = "0.4.35"
+nas-commands = { path = "../nas-commands" }
 nas-config = { path = "../nas-config" }
 nas-editor = { path = "../nas-editor" }
 nas-history = { path = "../nas-history" }
@@ -39,7 +40,6 @@ unicode-width = "=0.1.12"
 
 [dev-dependencies]
 insta = "1.49.0"
-nas-commands = { path = "../nas-commands" }
 tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dev-dependencies]

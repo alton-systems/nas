@@ -8,14 +8,36 @@
 //! Busca aproximada com a crate `nucleo`: `CaseMatching::Ignore` +
 //! `Normalization::Smart` já cobrem "sem diferenciar acentos nem
 //! maiúsculas" (`Config::DEFAULT` também liga os dois, por padrão).
+//!
+//! Desde docs/decisions/0013-linha-de-comando.md, a mesma paleta
+//! também serve de linha de comando: [`PaletteMode::Arguments`]
+//! guarda o nome do comando e o texto do argumento digitado depois
+//! dele, mas a paleta **não sabe o que é um `ArgKind`** nem o que
+//! fazer com o argumento — isso é decisão de `app.rs` (igual já é
+//! dono de `PromptKind`/`confirm_prompt`), que entra/sai do modo
+//! ([`Palette::enter_arguments`]/[`Palette::exit_arguments`]) de fora.
 
 use nas_keys::CatalogEntry;
 use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo::{Config, Matcher, Utf32Str};
 
+/// O modo da paleta — busca por nome (lista visível, `query` é o que
+/// foi digitado) ou argumentos de um comando já identificado (sem
+/// lista; `arg_input` é o que vai virar o argumento no `Enter`). Ver
+/// o comentário do módulo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteMode {
+    Search,
+    Arguments {
+        command_name: String,
+        arg_input: String,
+    },
+}
+
 pub struct Palette {
     pub query: String,
     pub selected: usize,
+    mode: PaletteMode,
     all: Vec<CatalogEntry>,
     matcher: Matcher,
     /// Índices em `all`, na ordem de exibição atual — recalculados a
@@ -33,20 +55,75 @@ impl Palette {
             matcher: Matcher::new(Config::DEFAULT),
             query: String::new(),
             selected: 0,
+            mode: PaletteMode::Search,
             visible: Vec::new(),
         };
         palette.rerank(recent);
         palette
     }
 
-    pub fn push_char(&mut self, c: char, recent: &[String]) {
-        self.query.push(c);
+    pub fn mode(&self) -> &PaletteMode {
+        &self.mode
+    }
+
+    /// `(nome do comando, texto do argumento)`, só em
+    /// `PaletteMode::Arguments`.
+    pub fn argument_state(&self) -> Option<(&str, &str)> {
+        match &self.mode {
+            PaletteMode::Search => None,
+            PaletteMode::Arguments {
+                command_name,
+                arg_input,
+            } => Some((command_name, arg_input)),
+        }
+    }
+
+    /// Entra em modo de argumentos pra `command_name` — quem chama
+    /// (`app.rs`) já decidiu que este nome pede argumento; a paleta
+    /// só guarda o texto. `arg_input` deixa o resto da linha já
+    /// digitado entrar junto (ex.: completar o nome por `Tab` começa
+    /// com `arg_input` vazio; terminar de digitar o espaço à mão
+    /// entra com o que já tinha depois dele).
+    pub fn enter_arguments(&mut self, command_name: String, arg_input: String) {
+        self.mode = PaletteMode::Arguments {
+            command_name,
+            arg_input,
+        };
+    }
+
+    /// Volta pro modo de busca, preservando o nome do comando como
+    /// `query` — backspace no início do argumento (nada mais pra
+    /// apagar ali) volta a editar o nome em vez de não fazer nada.
+    fn exit_arguments(&mut self, recent: &[String]) {
+        let PaletteMode::Arguments { command_name, .. } = &self.mode else {
+            return;
+        };
+        self.query = command_name.clone();
+        self.mode = PaletteMode::Search;
         self.rerank(recent);
     }
 
+    pub fn push_char(&mut self, c: char, recent: &[String]) {
+        match &mut self.mode {
+            PaletteMode::Search => {
+                self.query.push(c);
+                self.rerank(recent);
+            }
+            PaletteMode::Arguments { arg_input, .. } => arg_input.push(c),
+        }
+    }
+
     pub fn backspace(&mut self, recent: &[String]) {
-        self.query.pop();
-        self.rerank(recent);
+        match &mut self.mode {
+            PaletteMode::Search => {
+                self.query.pop();
+                self.rerank(recent);
+            }
+            PaletteMode::Arguments { arg_input, .. } if !arg_input.is_empty() => {
+                arg_input.pop();
+            }
+            PaletteMode::Arguments { .. } => self.exit_arguments(recent),
+        }
     }
 
     /// Move a seleção por `delta` posições (negativo = pra cima),
@@ -98,9 +175,16 @@ fn rank(all: &[CatalogEntry], query: &str, recent: &[String], matcher: &mut Matc
     let mut buf = Vec::new();
     let mut scored: Vec<(usize, u32)> = Vec::new();
     for (idx, entry) in all.iter().enumerate() {
-        // nome e descrição no mesmo texto buscado — "busca aproximada
-        // ... no nome e na descrição" (docs/keys.md).
-        let haystack = format!("{} {}", entry.description, entry.name);
+        // nome, descrição e apelidos (docs/decisions/0013-linha-de-
+        // comando.md) no mesmo texto buscado — um apelido é sinônimo
+        // pra achar o comando, não só pra digitar sabendo o nome
+        // dele de antemão.
+        let haystack = format!(
+            "{} {} {}",
+            entry.description,
+            entry.name,
+            entry.aliases.join(" ")
+        );
         if let Some(score) = pattern.score(Utf32Str::new(&haystack, &mut buf), matcher) {
             scored.push((idx, score));
         }
@@ -142,6 +226,10 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, description: &str) -> CatalogEntry {
+        entry_with_aliases(name, description, &[])
+    }
+
+    fn entry_with_aliases(name: &str, description: &str, aliases: &[&str]) -> CatalogEntry {
         CatalogEntry {
             name: name.to_string(),
             description: description.to_string(),
@@ -149,6 +237,7 @@ mod tests {
             ctrl: false,
             destructive: false,
             target: None,
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
         }
     }
 
@@ -236,5 +325,51 @@ mod tests {
         assert_eq!(palette.selected_entry().unwrap().name, "a");
         palette.move_selection(1);
         assert_eq!(palette.selected_entry().unwrap().name, "b");
+    }
+
+    #[test]
+    fn busca_por_apelido_encontra_o_nome_real() {
+        let catalog = vec![
+            entry_with_aliases("save", "salvar", &["w"]),
+            entry("quit", "sair do editor"),
+        ];
+        let mut palette = Palette::new(catalog, &[]);
+        palette.push_char('w', &[]);
+        let names: Vec<&str> = palette
+            .visible_entries()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["save"]);
+    }
+
+    #[test]
+    fn entrar_em_modo_de_argumentos_guarda_nome_e_argumento() {
+        let mut palette = Palette::new(vec![entry("goto-line", "ir para uma linha")], &[]);
+        assert_eq!(palette.mode(), &PaletteMode::Search);
+
+        palette.enter_arguments("goto-line".to_string(), "4".to_string());
+        assert_eq!(palette.argument_state(), Some(("goto-line", "4")));
+
+        palette.push_char('2', &[]);
+        assert_eq!(palette.argument_state(), Some(("goto-line", "42")));
+    }
+
+    #[test]
+    fn backspace_no_inicio_do_argumento_volta_pra_busca_com_o_nome() {
+        let catalog = vec![
+            entry("goto-line", "ir para uma linha"),
+            entry("save", "salvar"),
+        ];
+        let mut palette = Palette::new(catalog, &[]);
+        palette.enter_arguments("goto-line".to_string(), String::new());
+
+        palette.backspace(&[]); // nada no argumento pra apagar — sai do modo
+        assert_eq!(palette.mode(), &PaletteMode::Search);
+        assert_eq!(palette.query, "goto-line");
+        let names: Vec<&str> = palette
+            .visible_entries()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["goto-line"]);
     }
 }

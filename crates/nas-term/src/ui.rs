@@ -40,7 +40,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if let Some(palette) = &app.palette {
-        draw_palette(frame, root, palette);
+        draw_palette(frame, root, app, palette);
         return;
     }
 
@@ -132,7 +132,12 @@ const PALETTE_PROMPT: &str = "Paleta de comandos  »  ";
 /// alerta do which-key (`HINT_DESTRUCTIVE_COLOR`) na linha inteira,
 /// mais um prefixo `!` na descrição — nunca um emoji, que pode ter
 /// largura ambígua num terminal.
-fn draw_palette(frame: &mut Frame, area: Rect, palette: &Palette) {
+fn draw_palette(frame: &mut Frame, area: Rect, app: &App, palette: &Palette) {
+    if let Some((command_name, arg_input)) = palette.argument_state() {
+        draw_command_line_arguments(frame, area, app, command_name, arg_input);
+        return;
+    }
+
     let mut lines = vec![Line::from(Span::styled(
         format!("{PALETTE_PROMPT}{}", palette.query),
         Style::default().add_modifier(Modifier::BOLD),
@@ -183,12 +188,13 @@ fn draw_palette(frame: &mut Frame, area: Rect, palette: &Palette) {
             // sem largura ambígua num terminal (regra 8). O prefixo
             // `!` reforça o aviso mesmo onde a cor não se destaca
             // (ex.: o estilo reverso da seleção).
-            let (shortcut_style, text_style, description) = if entry.destructive {
+            let (shortcut_style, text_style, base_description) = if entry.destructive {
                 let alert = base.fg(HINT_DESTRUCTIVE_COLOR);
                 (alert, alert, format!("! {}", entry.description))
             } else {
                 (base.fg(HINT_KEY_COLOR), base, entry.description.clone())
             };
+            let description = with_aliases(&base_description, &entry.aliases);
 
             let spans = vec![
                 Span::styled(shortcut, shortcut_style),
@@ -202,6 +208,63 @@ fn draw_palette(frame: &mut Frame, area: Rect, palette: &Palette) {
     frame.render_widget(Paragraph::new(lines), area);
 
     let cursor_x = area.x + (PALETTE_PROMPT.chars().count() + palette.query.chars().count()) as u16;
+    frame.set_cursor_position((cursor_x.min(area.x + area.width.saturating_sub(1)), area.y));
+}
+
+/// Acrescenta os apelidos (`CatalogEntry::aliases`, docs/decisions/
+/// 0013-linha-de-comando.md) à descrição de uma linha da paleta —
+/// "descrição  ·  apelido1, apelido2" — nunca no lugar da descrição
+/// (que já é como a linha identifica o comando pro usuário; a paleta
+/// nunca mostra o nome técnico, `CatalogEntry::name`, direto). Sem
+/// apelido, devolve `description` sem mudança.
+fn with_aliases(description: &str, aliases: &[String]) -> String {
+    if aliases.is_empty() {
+        description.to_string()
+    } else {
+        format!("{description}  ·  {}", aliases.join(", "))
+    }
+}
+
+/// A linha de comando (docs/decisions/0013-linha-de-comando.md) —
+/// mesmo `PALETTE_PROMPT`, mas mostrando `"{comando} {argumento}"` em
+/// vez da busca, sem lista (nada mais pra escolher: o comando já foi
+/// identificado). Uma segunda linha mostra a assinatura
+/// (`App::command_line_signature`) — "a echo area mostra a
+/// assinatura" (item 1 da ADR); uma terceira, só se houver, mostra o
+/// erro de validação (`App::status_message`, ex.: número de linha
+/// inválido) na cor de alerta do which-key — sem fechar a paleta,
+/// que é quem chamou isto continuar desenhando no próximo quadro.
+fn draw_command_line_arguments(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    command_name: &str,
+    arg_input: &str,
+) {
+    let mut lines = vec![Line::from(Span::styled(
+        format!("{PALETTE_PROMPT}{command_name} {arg_input}"),
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
+    if let Some(signature) = app.command_line_signature() {
+        lines.push(Line::from(Span::styled(
+            signature,
+            Style::default().add_modifier(Modifier::DIM),
+        )));
+    }
+    if let Some(message) = app.status_message() {
+        lines.push(Line::from(Span::styled(
+            message.to_string(),
+            Style::default().fg(HINT_DESTRUCTIVE_COLOR),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
+
+    let prefix_len = PALETTE_PROMPT.chars().count()
+        + command_name.chars().count()
+        + 1
+        + arg_input.chars().count();
+    let cursor_x = area.x + prefix_len as u16;
     frame.set_cursor_position((cursor_x.min(area.x + area.width.saturating_sub(1)), area.y));
 }
 
@@ -886,6 +949,16 @@ mod tests {
             rendered.push('\n');
         }
         rendered
+    }
+
+    #[test]
+    fn with_aliases_acrescenta_sem_substituir_a_descricao() {
+        assert_eq!(with_aliases("salvar", &[]), "salvar");
+        assert_eq!(with_aliases("salvar", &["w".to_string()]), "salvar  ·  w");
+        assert_eq!(
+            with_aliases("salvar", &["w".to_string(), "sv".to_string()]),
+            "salvar  ·  w, sv"
+        );
     }
 
     #[test]
