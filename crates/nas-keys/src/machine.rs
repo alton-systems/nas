@@ -276,6 +276,12 @@ pub enum Action {
     /// como mostrar e executar a paleta — a máquina só sabe que foi
     /// pedida.
     OpenCommandPalette,
+    /// Abre a linha de comando direta (`/`, docs/decisions/0014-
+    /// linha-de-comando-direta.md) — uma entrada na echo area pro
+    /// mesmo motor de argumentos que a paleta já usa, sem tela
+    /// cheia. Quem chama decide como mostrar; a máquina só sabe que
+    /// foi pedida.
+    OpenCommandLine,
     /// `Enter`, dentro de `Review` — aceita o trecho sob o cursor
     /// (docs/decisions/0008-modo-de-revisao.md §3/§4). Reaproveita o
     /// significado que `Enter` já tem em todo outro estado (avançar/
@@ -356,6 +362,7 @@ impl Action {
             Action::SelectAll => "select-all",
             Action::Paste => "paste",
             Action::OpenCommandPalette => "open-command-palette",
+            Action::OpenCommandLine => "open-command-line",
             Action::ReviewAccept => "review-accept",
             Action::ReviewReject => "review-reject",
             Action::ReviewNextHunk => "review-next-hunk",

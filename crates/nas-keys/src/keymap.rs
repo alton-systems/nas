@@ -998,6 +998,7 @@ fn parse_action(name: &str) -> Result<Action, KeymapError> {
         "select-all" => Action::SelectAll,
         "paste" => Action::Paste,
         "open-command-palette" => Action::OpenCommandPalette,
+        "open-command-line" => Action::OpenCommandLine,
         "review-accept" => Action::ReviewAccept,
         "review-reject" => Action::ReviewReject,
         "goto-hunk" => Action::GotoHunk,
@@ -1065,6 +1066,26 @@ mod tests {
             keymap.objects_for_unit(Unit::Word).get(&Key::char(';')),
             Some(&Object::WordForward)
         );
+    }
+
+    /// docs/decisions/0014-linha-de-comando-direta.md — `/` abre a
+    /// linha de comando direta, com a descrição certa em
+    /// `[commands]`.
+    #[test]
+    fn barra_abre_a_linha_de_comando_direta() {
+        let keymap = Keymap::default_keymap();
+        assert_eq!(
+            keymap.visual.get(&Key::char('/')),
+            Some(&Binding::Action(Action::OpenCommandLine))
+        );
+
+        let catalog = keymap.catalog(ModalState::Visual);
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.name == "open-command-line")
+            .expect("open-command-line no catálogo");
+        assert_eq!(entry.keys, vec![Key::char('/')]);
+        assert_eq!(entry.description, "linha de comando");
     }
 
     #[test]

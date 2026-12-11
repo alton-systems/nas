@@ -86,6 +86,9 @@ W = { unit = "paragraph" }
 # Repetir o último composto que alterou o texto
 "." = "repeat"
 
+# Linha de comando direta (docs/decisions/0014-linha-de-comando-direta.md)
+"/" = "open-command-line"
+
 # Prefixos
 g = { prefix = "go" }
 SPC = { prefix = "leader" }
@@ -191,6 +194,7 @@ enter-insert = "entrar no modo de inserção"
 enter-visual = "entrar no modo visual"
 enter-sequential = "modo sequencial"
 open-command-palette = "paleta de comandos"
+open-command-line = "linha de comando"
 delete = "apagar"
 copy = "copiar"
 cut = "recortar"
