@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use nas_commands::{ArgKind, ArgSpec};
 use nas_editor::{Document, OpenError, RegionObject};
 use nas_history::{
     Author, CheckpointManifest, ExcludedReason, FileChange, Journal, ProjectId, format_timestamp,
@@ -20,6 +19,7 @@ use nas_keys::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::command_line::{CommandArgs, CommandLine, CommandLineMode, command_line_spec};
 use crate::file_selector::FileSelector;
 use crate::palette::{Palette, PaletteMode};
 
@@ -443,6 +443,13 @@ pub struct App {
     /// Visual (docs/keys.md); igual a `overlay`/`prompt`, nenhuma
     /// tecla chega à máquina modal enquanto ativa.
     pub palette: Option<Palette>,
+    /// A linha de comando direta (`/`, docs/decisions/0014-linha-de-
+    /// comando-direta.md), se houver uma — ver
+    /// [`crate::command_line::CommandLine`]. Igual a `overlay`/
+    /// `prompt`/`palette`: nenhuma tecla chega à máquina modal
+    /// enquanto ativa, e nunca coexiste com `palette` (os dois são
+    /// portas de entrada diferentes pro mesmo motor de argumentos).
+    pub command_line: Option<CommandLine>,
     /// Nomes de comando (`CatalogEntry::name`) executados pela paleta
     /// nesta sessão, mais recente primeiro — é o que faz os "usados
     /// recentemente" aparecerem primeiro na busca vazia (docs/keys.md).
@@ -550,6 +557,7 @@ impl App {
             reload_confirm_pending: false,
             overlay: None,
             palette: None,
+            command_line: None,
             recent_commands: Vec::new(),
             command_line_history: Vec::new(),
             command_line_history_cursor: None,
@@ -972,6 +980,11 @@ impl App {
             return;
         }
 
+        if self.command_line.is_some() {
+            self.handle_command_line_key(key);
+            return;
+        }
+
         if self.file_selector.is_some() {
             self.handle_file_selector_key(key);
             return;
@@ -1232,6 +1245,7 @@ impl App {
             }
             Action::PromptGotoLine => self.open_prompt(PromptKind::GotoLine),
             Action::OpenCommandPalette => self.open_command_palette(),
+            Action::OpenCommandLine => self.open_command_line(),
             Action::StartSelection => self.document_mut().start_selection(),
             Action::SelectAll => self.document_mut().select_all(),
             Action::Copy => self.copy(),
@@ -1439,6 +1453,13 @@ impl App {
         self.palette = Some(Palette::new(catalog, &self.recent_commands));
     }
 
+    /// `/`, docs/decisions/0014-linha-de-comando-direta.md — abre a
+    /// linha de comando direta na echo area, sem tela cheia (ao
+    /// contrário da paleta). Começa em `CommandLineMode::Name`, vazio.
+    fn open_command_line(&mut self) {
+        self.command_line = Some(CommandLine::new());
+    }
+
     /// `Esc` fecha sem executar nada. No modo de busca (lista
     /// visível): `Up`/`Down` movem a seleção; `Tab` completa o nome
     /// selecionado e entra em modo de argumentos direto, se ele pedir
@@ -1446,14 +1467,14 @@ impl App {
     /// normal entra na busca. No modo de argumentos (docs/decisions/
     /// 0013-linha-de-comando.md, sem lista): `Up`/`Down` navegam
     /// `command_line_history`; `Tab` completa o argumento pelo tipo
-    /// (`complete_command_line_argument`); `Enter` valida e despacha
+    /// (`complete_active_argument`); `Enter` valida e despacha
     /// (`execute_command_line_arguments`). Nunca chega à máquina modal
     /// enquanto a paleta está ativa, em nenhum dos dois modos (mesmo
     /// princípio de `handle_prompt_key`).
     fn handle_palette_key(&mut self, key: KeyEvent) {
         let in_arguments = matches!(
             self.palette.as_ref().map(Palette::mode),
-            Some(PaletteMode::Arguments { .. })
+            Some(PaletteMode::Arguments(_))
         );
         match key.code {
             KeyCode::Esc => self.palette = None,
@@ -1517,38 +1538,153 @@ impl App {
         self.sync_command_line_search_origin();
     }
 
+    /// Mesmo papel de `handle_palette_key`, pra linha de comando
+    /// direta (docs/decisions/0014-linha-de-comando-direta.md) — sem
+    /// o braço de `(` à parte: `CommandLine::push_char` já decide os
+    /// três sinais (`(`/`!`/`?`) sozinho, porque é ele quem sabe se
+    /// `typed` está vazio (primeiro caractere da linha).
+    fn handle_command_line_key(&mut self, key: KeyEvent) {
+        let in_arguments = matches!(
+            self.command_line.as_ref().map(CommandLine::mode),
+            Some(CommandLineMode::Arguments(_))
+        );
+        match key.code {
+            KeyCode::Esc => self.command_line = None,
+            KeyCode::Up if in_arguments => self.recall_command_line_history(1),
+            KeyCode::Down if in_arguments => self.recall_command_line_history(-1),
+            KeyCode::Tab => self.handle_command_line_tab(),
+            KeyCode::Enter if in_arguments => self.execute_command_line_arguments(),
+            KeyCode::Enter => self.execute_command_line_name(),
+            KeyCode::Backspace => {
+                self.command_line_history_cursor = None;
+                if let Some(command_line) = &mut self.command_line {
+                    command_line.backspace();
+                }
+                self.update_command_line_search();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.command_line_history_cursor = None;
+                self.push_command_line_char(c);
+                self.sync_direct_command_line_mode();
+                self.update_command_line_search();
+            }
+            _ => {}
+        }
+        self.sync_command_line_search_origin();
+    }
+
+    /// Digita um caractere na linha de comando direta e, se ele
+    /// acabou de decidir um dos três sinais (`CommandLine::push_char`
+    /// — `(`/`!`/`?` como primeiro caractere), mostra o aviso fixo
+    /// desta etapa uma vez só (a próxima tecla não mostra de novo,
+    /// porque o texto interno já não está mais vazio).
+    fn push_command_line_char(&mut self, c: char) {
+        let Some(command_line) = &mut self.command_line else {
+            return;
+        };
+        command_line.push_char(c);
+        let message = match command_line.mode() {
+            CommandLineMode::Steel(text) if text.is_empty() => {
+                Some("avaliar expressões chega com o Steel")
+            }
+            CommandLineMode::Shell(text) if text.is_empty() => {
+                Some("o executor de comandos com proveniência ainda não existe")
+            }
+            CommandLineMode::Ai(text) if text.is_empty() => Some("a tia ainda não existe"),
+            _ => None,
+        };
+        if let Some(message) = message {
+            self.set_status_message(message.to_string());
+        }
+    }
+
+    /// O `CommandArgs` do modo de argumentos ativo — da paleta ou da
+    /// linha de comando direta, nunca as duas ao mesmo tempo. Ponto
+    /// único de leitura pra toda lógica compartilhada entre os dois
+    /// hosts (assinatura, validação, busca incremental).
+    fn active_arguments(&self) -> Option<&CommandArgs> {
+        self.palette
+            .as_ref()
+            .and_then(Palette::arguments)
+            .or_else(|| self.command_line.as_ref().and_then(CommandLine::arguments))
+    }
+
+    /// A versão mutável de `active_arguments` — pra completar (`Tab`)
+    /// e recuperar do histórico (`Up`/`Down`), que mudam o argumento
+    /// sem trocar de modo.
+    fn active_arguments_mut(&mut self) -> Option<&mut CommandArgs> {
+        if let Some(palette) = &mut self.palette
+            && let Some(args) = palette.arguments_mut()
+        {
+            return Some(args);
+        }
+        self.command_line
+            .as_mut()
+            .and_then(CommandLine::arguments_mut)
+    }
+
+    /// Se `text` (até o primeiro espaço, depois de resolver um
+    /// eventual apelido) bate com um nome que tem assinatura
+    /// (`command_line_spec`), entra em modo de argumentos — o resto
+    /// de `text`, se houver, vira o argumento inicial. Compartilhado
+    /// por `sync_command_line_mode` (paleta) e
+    /// `sync_direct_command_line_mode` (linha de comando direta) —
+    /// a única diferença entre os dois hosts é de onde `text` vem.
+    fn try_enter_arguments_from_text(&mut self, text: &str) -> bool {
+        let Some((typed_name, rest)) = text.split_once(' ') else {
+            return false;
+        };
+        let real_name = self.modal.resolve_command_alias(typed_name).to_string();
+        if command_line_spec(&real_name).is_none() {
+            return false;
+        }
+        self.enter_command_line_arguments(real_name, rest.to_string());
+        true
+    }
+
     /// Depois de toda tecla que muda `palette.query` no modo de
-    /// busca: se o texto até o primeiro espaço (depois de resolver um
-    /// eventual apelido, §3 da ADR) bate com um nome que tem
-    /// assinatura (`command_line_spec`), entra em modo de argumentos
-    /// — o resto da linha, se já havia algo digitado, vira o
-    /// argumento inicial. Sem espaço nenhum ainda, ou nome que não
-    /// bate com nada conhecido, não faz nada (continua no modo de
-    /// busca normal).
+    /// busca: ver `try_enter_arguments_from_text`. Sem espaço nenhum
+    /// ainda, ou nome que não bate com nada conhecido, não faz nada
+    /// (continua no modo de busca normal).
     fn sync_command_line_mode(&mut self) {
         let Some(palette) = &self.palette else { return };
         if !matches!(palette.mode(), PaletteMode::Search) {
             return;
         }
-        let Some((typed_name, rest)) = palette.query.split_once(' ') else {
+        let query = palette.query.clone();
+        self.try_enter_arguments_from_text(&query);
+    }
+
+    /// Mesma ideia de `sync_command_line_mode`, pro modo `Name` da
+    /// linha de comando direta.
+    fn sync_direct_command_line_mode(&mut self) {
+        let Some(command_line) = &self.command_line else {
             return;
         };
-        let real_name = self.modal.resolve_command_alias(typed_name).to_string();
-        if command_line_spec(&real_name).is_none() {
+        let Some(typed) = command_line.typed() else {
             return;
-        }
-        let arg_input = rest.to_string();
-        self.enter_command_line_arguments(real_name, arg_input);
+        };
+        let typed = typed.to_string();
+        self.try_enter_arguments_from_text(&typed);
     }
 
     /// Entra em modo de argumentos — ponto único (também usado por
-    /// `sync_command_line_mode`, `handle_palette_tab` e
-    /// `recall_command_line_history`) pra zerar o cursor de histórico
-    /// de uma navegação anterior, que só `recall_command_line_history`
-    /// deve preservar entre teclas.
+    /// `try_enter_arguments_from_text`, `handle_palette_tab`,
+    /// `handle_command_line_tab` e `recall_command_line_history`) pra
+    /// zerar o cursor de histórico de uma navegação anterior, que só
+    /// `recall_command_line_history` deve preservar entre teclas.
+    /// Escreve em qualquer host que esteja ativo — no máximo um dos
+    /// dois (`palette`/`command_line`) é `Some` por vez.
     fn enter_command_line_arguments(&mut self, command_name: String, arg_input: String) {
         if let Some(palette) = &mut self.palette {
-            palette.enter_arguments(command_name, arg_input);
+            palette.enter_arguments(command_name.clone(), arg_input.clone());
+        }
+        if let Some(command_line) = &mut self.command_line {
+            command_line.enter_arguments(command_name, arg_input);
         }
         self.command_line_history_cursor = None;
     }
@@ -1560,7 +1696,7 @@ impl App {
     /// nem apertar espaço — só quando esse nome pede argumento
     /// (`command_line_spec`); senão não faz nada. No modo de
     /// argumentos, completa o valor digitado pelo tipo
-    /// (`complete_command_line_argument`).
+    /// (`complete_active_argument`).
     fn handle_palette_tab(&mut self) {
         let Some(palette) = &self.palette else { return };
         match palette.mode() {
@@ -1574,58 +1710,81 @@ impl App {
                 }
                 self.enter_command_line_arguments(name, String::new());
             }
-            PaletteMode::Arguments {
-                command_name,
-                arg_input,
-            } => {
-                let command_name = command_name.clone();
-                let arg_input = arg_input.clone();
-                self.complete_command_line_argument(&command_name, &arg_input);
-            }
+            PaletteMode::Arguments(_) => self.complete_active_argument(),
         }
     }
 
-    /// Completa o argumento digitado pelo `ArgKind` do comando ativo
-    /// — só `Checkpoint` tem fonte de completar nesta etapa (lista de
-    /// `nas_history::list_checkpoints`, ciclando pro próximo nome cujo
-    /// prefixo bate com o que já foi digitado; dá a volta no fim). As
-    /// outras `ArgKind` desta etapa (`Number`/`FreeText`) não têm
-    /// fonte de completar, então `Tab` não faz nada pra elas.
-    fn complete_command_line_argument(&mut self, command_name: &str, arg_input: &str) {
-        let Some(ArgKind::Checkpoint) = command_line_spec(command_name)
-            .and_then(|specs| specs.first())
-            .map(|spec| spec.kind)
-        else {
+    /// `Tab` na linha de comando direta: no modo `Name`, completa o
+    /// texto digitado por prefixo contra o catálogo
+    /// (`CommandLine::complete_name`) — se isso resolveu pra um nome
+    /// exato que pede argumento, já entra em modo de argumentos
+    /// direto, mesma UX de `handle_palette_tab`. No modo de
+    /// argumentos, completa pelo tipo (`complete_active_argument`,
+    /// compartilhado com a paleta). Nos três sinais (Steel/shell/IA),
+    /// não faz nada — não há nada pra completar.
+    fn handle_command_line_tab(&mut self) {
+        let Some(command_line) = &self.command_line else {
             return;
         };
+        match command_line.mode() {
+            CommandLineMode::Name { .. } => {
+                let catalog = self.modal.command_catalog();
+                if let Some(command_line) = &mut self.command_line {
+                    command_line.complete_name(&catalog);
+                }
+                let Some(typed) = self.command_line.as_ref().and_then(CommandLine::typed) else {
+                    return;
+                };
+                let real_name = self.modal.resolve_command_alias(typed).to_string();
+                if command_line_spec(&real_name).is_some() {
+                    self.enter_command_line_arguments(real_name, String::new());
+                }
+            }
+            CommandLineMode::Arguments(_) => self.complete_active_argument(),
+            CommandLineMode::Steel(_) | CommandLineMode::Shell(_) | CommandLineMode::Ai(_) => {}
+        }
+    }
+
+    /// Completa o argumento ativo (paleta ou linha de comando direta)
+    /// pelo `ArgKind` do comando — só `Checkpoint` tem fonte de
+    /// completar nesta etapa; as outras (`Number`/`FreeText`) não
+    /// fazem nada (`CommandArgs::complete` já sabe disso, mas evita
+    /// ler o histórico de checkpoints do disco sem necessidade).
+    fn complete_active_argument(&mut self) {
+        if !self
+            .active_arguments()
+            .is_some_and(CommandArgs::needs_checkpoint_candidates)
+        {
+            return;
+        }
+        let checkpoint_names = self.checkpoint_names();
+        if let Some(args) = self.active_arguments_mut() {
+            args.complete(&checkpoint_names);
+        }
+    }
+
+    /// Os nomes de todo checkpoint do projeto — fonte de completar de
+    /// `ArgKind::Checkpoint` (`complete_active_argument`). Vazio sem
+    /// projeto ligado.
+    fn checkpoint_names(&self) -> Vec<String> {
         let Some(history_dir) = self.history_dir() else {
-            return;
+            return Vec::new();
         };
-        let mut names: Vec<String> = nas_history::list_checkpoints(&history_dir)
+        nas_history::list_checkpoints(&history_dir)
             .unwrap_or_default()
             .into_iter()
             .map(|checkpoint| checkpoint.name)
-            .filter(|name| name.starts_with(arg_input))
-            .collect();
-        names.sort();
-        names.dedup();
-        let Some(next) = (match names.iter().position(|name| name == arg_input) {
-            Some(idx) => names.get((idx + 1) % names.len()),
-            None => names.first(),
-        }) else {
-            return;
-        };
-        let next = next.clone();
-        self.enter_command_line_arguments(command_name.to_string(), next);
+            .collect()
     }
 
-    /// `Up`/`Down` no modo de argumentos: navega
-    /// `command_line_history` (mais recente no índice 0) — `delta`
-    /// positivo vai pra uma linha mais antiga (índice maior), negativo
-    /// pra uma mais recente. Sem navegação em andamento
-    /// (`command_line_history_cursor` em `None`), só `delta` positivo
-    /// começa, na linha mais recente (índice 0) — a tecla "mais nova"
-    /// não faz nada quando já se está editando, não navegando.
+    /// `Up`/`Down` no modo de argumentos (paleta ou linha de comando
+    /// direta): navega `command_line_history` (mais recente no
+    /// índice 0) — `delta` positivo vai pra uma linha mais antiga
+    /// (índice maior), negativo pra uma mais recente. Sem navegação
+    /// em andamento (`command_line_history_cursor` em `None`), só
+    /// `delta` positivo começa, na linha mais recente (índice 0) — a
+    /// tecla "mais nova" não faz nada quando já se está editando, não
+    /// navegando.
     fn recall_command_line_history(&mut self, delta: isize) {
         let len = self.command_line_history.len();
         if len == 0 {
@@ -1645,26 +1804,24 @@ impl App {
         let line = self.command_line_history[next].clone();
         let (name, arg_input) = line.split_once(' ').unwrap_or((line.as_str(), ""));
         let (name, arg_input) = (name.to_string(), arg_input.to_string());
-        if let Some(palette) = &mut self.palette {
-            palette.enter_arguments(name, arg_input);
+        if let Some(args) = self.active_arguments_mut() {
+            args.set(name, arg_input);
         }
         self.command_line_history_cursor = Some(next);
     }
 
-    /// Mantém `command_line_search_origin` em `Some` só enquanto a
-    /// paleta está em modo de argumentos pro comando "search" —
-    /// lazy: só define na primeira vez que o modo bate (pra guardar a
-    /// posição real do cursor no instante em que "search" foi
-    /// selecionado, nunca recalculada depois, igual
+    /// Mantém `command_line_search_origin` em `Some` só enquanto o
+    /// modo de argumentos ativo (paleta ou linha de comando direta) é
+    /// pro comando "search" — lazy: só define na primeira vez que o
+    /// modo bate (pra guardar a posição real do cursor no instante em
+    /// que "search" foi selecionado, nunca recalculada depois, igual
     /// `Action::PromptSearch` já fazia com `Prompt::search_origin`).
-    /// Chamado ao fim de todo `handle_palette_key`, então nunca fica
-    /// desatualizado por uma tecla que mudou o modo sem passar por um
-    /// dos métodos que já cuidam disso.
+    /// Chamado ao fim de todo `handle_palette_key`/
+    /// `handle_command_line_key`, então nunca fica desatualizado por
+    /// uma tecla que mudou o modo sem passar por um dos métodos que
+    /// já cuidam disso.
     fn sync_command_line_search_origin(&mut self) {
-        let is_search = matches!(
-            self.palette.as_ref().and_then(Palette::argument_state),
-            Some(("search", _))
-        );
+        let is_search = self.active_arguments().map(CommandArgs::command_name) == Some("search");
         if !is_search {
             self.command_line_search_origin = None;
         } else if self.command_line_search_origin.is_none() {
@@ -1673,19 +1830,18 @@ impl App {
     }
 
     /// A busca incremental da linha de comando — mesma lógica de
-    /// `update_incremental_search`, só que a partir do argumento do
-    /// modo de argumentos (`palette.argument_state()`) em vez de
-    /// `self.prompt`. Sem efeito fora do modo de argumentos pro
-    /// comando "search", ou antes de `command_line_search_origin`
-    /// existir.
+    /// `update_incremental_search`, só que a partir do argumento ativo
+    /// (`active_arguments`) em vez de `self.prompt`. Sem efeito fora
+    /// do modo de argumentos pro comando "search", ou antes de
+    /// `command_line_search_origin` existir.
     fn update_command_line_search(&mut self) {
-        let Some((name, query)) = self.palette.as_ref().and_then(Palette::argument_state) else {
+        let Some(args) = self.active_arguments() else {
             return;
         };
-        if name != "search" {
+        if args.command_name() != "search" {
             return;
         }
-        let query = query.to_string();
+        let query = args.arg_input().to_string();
         let Some(origin) = self.command_line_search_origin else {
             return;
         };
@@ -1694,46 +1850,39 @@ impl App {
         }
     }
 
-    /// `Enter` no modo de argumentos: valida pelo `ArgKind` — só
-    /// `Number` (`goto-line`) tem validação própria aqui, porque é a
-    /// única cuja falha não deveria fechar a paleta (item 1 da ADR
-    /// 0013: "um erro de argumento aparece ali mesmo, sem fechar").
+    /// `Enter` no modo de argumentos (paleta ou linha de comando
+    /// direta): valida pelo `ArgKind` (`CommandArgs::validation_error`
+    /// — só `Number`, `goto-line`, tem validação própria, porque é a
+    /// única cuja falha não deveria fechar a UI; item 1 da ADR 0013:
+    /// "um erro de argumento aparece ali mesmo, sem fechar").
     /// `FreeText`/`Checkpoint` sempre despacham (a recusa de nome
-    /// vazio em `checkpoint_new`, por exemplo, já existe e continua
-    /// valendo — só que, como antes da linha de comando, fecha a
-    /// paleta igual; não há regressão, só não há o reforço novo que
-    /// só `Number` pede). Despacha pro mesmo método que
-    /// `confirm_prompt` já usa pra cada `PromptKind` — nunca o
-    /// `nas_commands::Registry` (ADR 0009). Grava
-    /// `"{nome_real} {argumento}"` em `command_line_history`.
+    /// vazio em `checkpoint_new`, por exemplo, já existe no comando
+    /// em si). Despacha pro mesmo método que `confirm_prompt` já usa
+    /// pra cada `PromptKind` — nunca o `nas_commands::Registry` (ADR
+    /// 0009). Grava `"{nome_real} {argumento}"` em
+    /// `command_line_history`.
     fn execute_command_line_arguments(&mut self) {
-        let Some((command_name, arg_input)) = self
-            .palette
-            .as_ref()
-            .and_then(Palette::argument_state)
-            .map(|(name, arg)| (name.to_string(), arg.to_string()))
-        else {
+        let Some(args) = self.active_arguments().cloned() else {
             return;
         };
-        let Some(specs) = command_line_spec(&command_name) else {
+        if command_line_spec(args.command_name()).is_none() {
             self.palette = None;
+            self.command_line = None;
             return;
-        };
-        if let Some(spec) = specs.first()
-            && spec.kind == ArgKind::Number
-            && arg_input.trim().parse::<usize>().is_err()
-        {
-            self.set_status_message("Número de linha inválido.".to_string());
+        }
+        if let Some(message) = args.validation_error() {
+            self.set_status_message(message);
             return;
         }
 
         self.palette = None;
-        self.remember_recent_command(command_name.clone());
-        self.remember_command_line(format!("{command_name} {arg_input}"));
-        match command_name.as_str() {
-            "goto-line" => self.goto_line(&arg_input),
-            "checkpoint-new" => self.checkpoint_new(&arg_input),
-            "checkpoint-restore" => self.restore_checkpoint(&arg_input),
+        self.command_line = None;
+        self.remember_recent_command(args.command_name().to_string());
+        self.remember_command_line(args.history_line());
+        match args.command_name() {
+            "goto-line" => self.goto_line(args.arg_input()),
+            "checkpoint-new" => self.checkpoint_new(args.arg_input()),
+            "checkpoint-restore" => self.restore_checkpoint(args.arg_input()),
             // já atualizado incrementalmente, tecla a tecla, por
             // `update_command_line_search` — `Enter` só confirma a
             // posição onde o cursor já está.
@@ -1742,64 +1891,77 @@ impl App {
         }
     }
 
-    /// A assinatura do comando ativo no modo de argumentos — "{nome}:
-    /// {tipo legível}" de cada `ArgSpec`, pra `ui::draw_palette`
-    /// desenhar (docs/decisions/0013-linha-de-comando.md, item 1: "a
-    /// echo area mostra a assinatura"). `None` fora do modo de
-    /// argumentos.
-    pub(crate) fn command_line_signature(&self) -> Option<String> {
-        let (command_name, _) = self.palette.as_ref()?.argument_state()?;
-        let specs = command_line_spec(command_name)?;
-        Some(
-            specs
-                .iter()
-                .map(|spec| format!("{}: {}", spec.name, arg_kind_label(spec.kind)))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-    }
-
-    /// `Enter` na paleta: fecha a sobreposição e executa o item
-    /// selecionado. Com atalho (`keys` não vazio), alimenta a máquina
-    /// modal com a sequência de teclas — "executar pela paleta faz
-    /// exatamente o mesmo que a tecla" (docs/keys.md), incluindo abrir
-    /// um prompt se o comando pedir algo (ex.: `g l`, ir para uma
-    /// linha) ou só armar um verbo/unidade pendente (ex.: `delete`,
-    /// que espera um objeto a seguir, como `d` sozinho já fazia antes
-    /// da paleta existir) — preserva nuances como "verbo age na hora
-    /// se já houver uma seleção", que só uma tecla de verdade sabe
-    /// decidir. Sem atalho, despacha direto via `CatalogEntry::target`
-    /// (`Machine::dispatch` pra um `Binding`, ou
-    /// `dispatch_system_action` pra uma `SystemAction`) — é como o
-    /// comando continua executável mesmo depois do usuário remover a
-    /// única tecla dele do keymap (docs/config.md, `chave = false`).
-    /// Sem nada selecionado (lista vazia) ou sem `target` nenhum
-    /// (objeto puro, ex. `current-line` — só faz sentido como
-    /// complemento de um verbo já pendente, não tem execução sozinha),
-    /// só fecha, sem marcar nada como usado.
-    fn execute_palette_entry(&mut self) {
-        let Some(entry) = self.palette.as_ref().and_then(Palette::selected_entry) else {
-            self.palette = None;
+    /// `Enter` no modo `Name` da linha de comando direta (nunca
+    /// acontece na paleta, que sempre tem uma seleção pra
+    /// `execute_palette_entry` despachar) — docs/decisions/0014-
+    /// linha-de-comando-direta.md, item 4: um nome exato **com**
+    /// `ArgSpec` entra em modo de argumentos (nunca abre o prompt
+    /// antigo, mesmo sem o espaço digitado); um nome exato **sem**
+    /// `ArgSpec` despacha direto, igual a selecionar esse nome na
+    /// paleta sem argumento (`execute_catalog_command`); um nome que
+    /// não bate com nada mostra erro, sem fechar.
+    fn execute_command_line_name(&mut self) {
+        let Some(command_line) = &self.command_line else {
             return;
         };
-        let name = entry.name.clone();
-        let keys = entry.keys.clone();
+        let Some(typed) = command_line.typed() else {
+            return;
+        };
+        let typed = typed.trim().to_string();
+        if typed.is_empty() {
+            return;
+        }
+        let real_name = self.modal.resolve_command_alias(&typed).to_string();
+        if command_line_spec(&real_name).is_some() {
+            self.enter_command_line_arguments(real_name, String::new());
+            return;
+        }
+        let catalog = self.modal.command_catalog();
+        if !catalog.iter().any(|entry| entry.name == real_name) {
+            self.set_status_message(format!("comando desconhecido: {typed:?}"));
+            return;
+        }
+        self.command_line = None;
+        self.execute_catalog_command(&real_name);
+    }
+
+    /// A assinatura do comando ativo no modo de argumentos — "{nome}:
+    /// {tipo legível}" de cada `ArgSpec`, pra `ui::draw_palette`/
+    /// `ui::echo_area_lines` desenharem (docs/decisions/0013-linha-de-
+    /// comando.md, item 1: "a echo area mostra a assinatura"). `None`
+    /// fora do modo de argumentos.
+    pub(crate) fn command_line_signature(&self) -> Option<String> {
+        self.active_arguments()?.signature()
+    }
+
+    /// Despacha um comando do catálogo **pelo nome**, sem precisar de
+    /// nenhuma seleção numa lista — a mesma lógica que
+    /// `execute_palette_entry` já tinha (replicar a tecla, se houver;
+    /// senão despachar via `CommandTarget`), extraída pra servir
+    /// também a linha de comando direta (`execute_command_line_name`,
+    /// docs/decisions/0014-linha-de-comando-direta.md). Devolve
+    /// `false` se `name` não é um nome do catálogo atual — quem chama
+    /// já resolveu qualquer apelido antes.
+    fn execute_catalog_command(&mut self, name: &str) -> bool {
+        let catalog = self.modal.command_catalog();
+        let Some(entry) = catalog.into_iter().find(|entry| entry.name == name) else {
+            return false;
+        };
+        let keys = entry.keys;
         let ctrl = entry.ctrl;
-        let target = entry.target.clone();
-        self.palette = None;
+        let target = entry.target;
+        self.remember_recent_command(entry.name);
 
         if !keys.is_empty() {
-            self.remember_recent_command(name);
             for (i, key) in keys.into_iter().enumerate() {
                 self.handle_key(synthesize_key_event(key, ctrl && i == 0));
             }
-            return;
+            return true;
         }
 
         let Some(target) = target else {
-            return;
+            return true;
         };
-        self.remember_recent_command(name);
         match target {
             nas_keys::CommandTarget::Modal(binding) => {
                 for action in self.modal.dispatch(binding) {
@@ -1808,6 +1970,28 @@ impl App {
             }
             nas_keys::CommandTarget::System(action) => self.dispatch_system_action(action),
         }
+        true
+    }
+
+    /// `Enter` na paleta, no modo de busca: fecha a sobreposição e
+    /// despacha o item selecionado por nome (`execute_catalog_command`
+    /// — "executar pela paleta faz exatamente o mesmo que a tecla",
+    /// docs/keys.md, incluindo abrir um prompt se o comando pedir
+    /// algo via tecla composta, ou armar um verbo/unidade pendente).
+    /// Sem nada selecionado (lista vazia), só fecha, sem marcar nada
+    /// como usado.
+    fn execute_palette_entry(&mut self) {
+        let Some(name) = self
+            .palette
+            .as_ref()
+            .and_then(Palette::selected_entry)
+            .map(|entry| entry.name.clone())
+        else {
+            self.palette = None;
+            return;
+        };
+        self.palette = None;
+        self.execute_catalog_command(&name);
     }
 
     /// Mais recente primeiro, sem repetir — um comando já na lista é
@@ -3830,69 +4014,6 @@ impl nas_history::RestoreTarget for App {
     }
 }
 
-/// Os comandos que o modo de argumentos da linha de comando
-/// (docs/decisions/0013-linha-de-comando.md) cobre nesta etapa — só
-/// os quatro que já tinham um prompt de teclado antes de existir uma
-/// linha de comando; `switch-buffer` e `history-delete` ficam de fora
-/// de propósito, e os comandos do registro `nas-commands` (`edit`,
-/// `open_file`, `search`...) nunca entram aqui — ver issue #52.
-/// Chaveado pelo **nome real** do catálogo, nunca um apelido
-/// (`App::sync_command_line_mode` já resolve antes de consultar).
-const COMMAND_LINE_ARG_SPECS: &[(&str, &[ArgSpec])] = &[
-    (
-        "goto-line",
-        &[ArgSpec {
-            name: "linha",
-            kind: ArgKind::Number,
-            optional: false,
-        }],
-    ),
-    (
-        "checkpoint-new",
-        &[ArgSpec {
-            name: "nome",
-            kind: ArgKind::FreeText,
-            optional: false,
-        }],
-    ),
-    (
-        "checkpoint-restore",
-        &[ArgSpec {
-            name: "checkpoint",
-            kind: ArgKind::Checkpoint,
-            optional: false,
-        }],
-    ),
-    (
-        "search",
-        &[ArgSpec {
-            name: "padrão",
-            kind: ArgKind::FreeText,
-            optional: false,
-        }],
-    ),
-];
-
-fn command_line_spec(name: &str) -> Option<&'static [ArgSpec]> {
-    COMMAND_LINE_ARG_SPECS
-        .iter()
-        .find(|(candidate, _)| *candidate == name)
-        .map(|(_, specs)| *specs)
-}
-
-/// Como `ui::draw_palette` descreve o tipo de um `ArgKind` na echo
-/// area da linha de comando — texto curto, não o nome Rust da
-/// variante.
-fn arg_kind_label(kind: ArgKind) -> &'static str {
-    match kind {
-        ArgKind::Path => "caminho",
-        ArgKind::Checkpoint => "checkpoint existente",
-        ArgKind::Number => "número",
-        ArgKind::FreeText => "texto",
-        ArgKind::Enum(_) => "um destes valores",
-    }
-}
-
 /// Mensagem de status pra um checkpoint recém-criado — avisa quais
 /// arquivos ficaram de fora de `objects/` (grandes demais ou
 /// não-UTF8), se algum (docs/decisions/0005 §5: "nunca falha
@@ -4880,6 +5001,187 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('.'))); // repete o composto
         assert_eq!(text(&app), "c");
+    }
+
+    /// docs/decisions/0014-linha-de-comando-direta.md — `/` abre a
+    /// linha de comando direta na echo area, sem tela cheia: o texto
+    /// do buffer continua visível por cima (ao contrário da paleta,
+    /// que ocupa a tela inteira).
+    #[test]
+    fn barra_abre_a_linha_de_comando_sem_sobrepor_o_texto() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "ola mundo");
+
+        app.handle_key(key(KeyCode::Char('/')));
+
+        assert!(app.command_line.is_some());
+        assert!(app.overlay.is_none());
+        assert!(app.palette.is_none());
+        assert!(app.file_selector.is_none());
+        assert_eq!(text(&app), "ola mundo");
+    }
+
+    #[test]
+    fn barra_goto_line_com_argumento_e_enter_pula_de_linha_sem_abrir_a_paleta() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "um\ndois\ntres");
+
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "goto-line 3");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.command_line.is_none());
+        assert!(app.palette.is_none());
+        assert_eq!(app.document().cursor_position().line, 2);
+    }
+
+    #[test]
+    fn barra_tab_completa_pro_nome_e_entra_em_modo_de_argumentos() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "um\ndois\ntres");
+
+        app.handle_key(key(KeyCode::Char('/')));
+        // "goto-hunk" também começa por "goto" (é global, docs/keys.md
+        // §5.5) — "goto-li" já é só "goto-line".
+        type_str(&mut app, "goto-li");
+        app.handle_key(key(KeyCode::Tab));
+
+        let CommandLineMode::Arguments(args) = app.command_line.as_ref().unwrap().mode() else {
+            panic!("'goto-li' deveria completar pro nome e entrar em modo de argumentos");
+        };
+        assert_eq!(args.command_name(), "goto-line");
+        assert_eq!(args.arg_input(), "");
+    }
+
+    #[test]
+    fn barra_comando_desconhecido_mostra_erro_sem_fechar() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "zzz");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(
+            app.command_line.is_some(),
+            "nome desconhecido não deveria fechar a linha de comando"
+        );
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("comando desconhecido: \"zzz\"")
+        );
+    }
+
+    /// Item 4 da ADR 0014: nome exato **com** `ArgSpec`, sem o espaço
+    /// digitado — `Enter` entra em modo de argumentos, nunca abre o
+    /// prompt antigo (`PromptKind::GotoLine`).
+    #[test]
+    fn barra_goto_line_sem_argumento_entra_em_argumentos_sem_abrir_o_prompt_antigo() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "um\ndois\ntres");
+
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "goto-line");
+        app.handle_key(key(KeyCode::Enter));
+
+        let CommandLineMode::Arguments(args) = app.command_line.as_ref().unwrap().mode() else {
+            panic!("'goto-line' sozinho deveria entrar em modo de argumentos");
+        };
+        assert_eq!(args.command_name(), "goto-line");
+        assert_eq!(args.arg_input(), "");
+        assert!(app.prompt.is_none());
+    }
+
+    /// Item 4 da ADR 0014: nome exato **sem** `ArgSpec` despacha
+    /// direto — mesmo resultado de selecionar esse nome na paleta sem
+    /// argumento e apertar `Enter`.
+    #[test]
+    fn barra_save_sem_argumento_despacha_direto() {
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("arquivo.txt");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "ola mundo");
+
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "save");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.command_line.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ola mundo");
+    }
+
+    /// `apelido_definido_pelo_usuario_aparece_ao_lado_do_nome_real_na_busca`
+    /// já cobre a paleta — a mesma resolução de apelido
+    /// (`Machine::resolve_command_alias`) vale pra linha de comando
+    /// direta, docs/decisions/0014-linha-de-comando-direta.md.
+    #[test]
+    fn apelido_do_usuario_funciona_na_linha_de_comando_direta() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let keymap =
+            nas_keys::Keymap::from_toml_str(&format!("{}\nw = \"save\"\n", nas_keys::DEFAULT_TOML))
+                .expect("keymap com apelido deveria ser válido");
+        app.modal.set_keymap(keymap);
+
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let path = dir.path().join("arquivo.txt");
+        app.handle_key(ctrl_key(KeyCode::Char('o')));
+        type_str(&mut app, path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+        type_text(&mut app, "ola mundo");
+
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "w");
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(app.command_line.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ola mundo");
+    }
+
+    /// O histórico persistido (`command_line_history.json`) é
+    /// compartilhado pelos dois caminhos — uma linha gravada pela
+    /// linha de comando direta aparece no `Up`/`Down` da paleta, e
+    /// vice-versa (docs/decisions/0014-linha-de-comando-direta.md,
+    /// item 5).
+    #[test]
+    fn historico_da_linha_de_comando_funciona_pelos_dois_caminhos() {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        attached_full_history(&mut app, project_dir.path(), state_home.path());
+        type_text(&mut app, "um\ndois\ntres");
+
+        // Grava "goto-line 2" pela linha de comando direta.
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "goto-line 2");
+        app.handle_key(key(KeyCode::Enter));
+
+        // Recupera pela paleta.
+        app.handle_key(shift_key(KeyCode::Char(' ')));
+        type_str(&mut app, "goto-line ");
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            app.palette.as_ref().and_then(Palette::argument_state),
+            Some(("goto-line", "2"))
+        );
+        app.handle_key(key(KeyCode::Esc));
+
+        // Grava "goto-line 3" pela paleta.
+        app.handle_key(shift_key(KeyCode::Char(' ')));
+        type_str(&mut app, "goto-line 3");
+        app.handle_key(key(KeyCode::Enter));
+
+        // Recupera pela linha de comando direta.
+        app.handle_key(key(KeyCode::Char('/')));
+        type_str(&mut app, "goto-line ");
+        app.handle_key(key(KeyCode::Up));
+        let CommandLineMode::Arguments(args) = app.command_line.as_ref().unwrap().mode() else {
+            panic!("deveria estar em modo de argumentos");
+        };
+        assert_eq!(args.command_name(), "goto-line");
+        assert_eq!(args.arg_input(), "3");
     }
 
     #[test]

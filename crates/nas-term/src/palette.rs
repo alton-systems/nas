@@ -11,27 +11,28 @@
 //!
 //! Desde docs/decisions/0013-linha-de-comando.md, a mesma paleta
 //! também serve de linha de comando: [`PaletteMode::Arguments`]
-//! guarda o nome do comando e o texto do argumento digitado depois
-//! dele, mas a paleta **não sabe o que é um `ArgKind`** nem o que
-//! fazer com o argumento — isso é decisão de `app.rs` (igual já é
-//! dono de `PromptKind`/`confirm_prompt`), que entra/sai do modo
+//! guarda o motor compartilhado de argumentos
+//! ([`crate::command_line::CommandArgs`], também usado pela linha de
+//! comando direta — docs/decisions/0014-linha-de-comando-direta.md),
+//! mas a paleta **não sabe o que é um `ArgKind`** nem o que fazer com
+//! o argumento — isso é decisão de `app.rs` (igual já é dono de
+//! `PromptKind`/`confirm_prompt`), que entra/sai do modo
 //! ([`Palette::enter_arguments`]/[`Palette::exit_arguments`]) de fora.
 
 use nas_keys::CatalogEntry;
 use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo::{Config, Matcher, Utf32Str};
 
+use crate::command_line::CommandArgs;
+
 /// O modo da paleta — busca por nome (lista visível, `query` é o que
 /// foi digitado) ou argumentos de um comando já identificado (sem
-/// lista; `arg_input` é o que vai virar o argumento no `Enter`). Ver
-/// o comentário do módulo.
+/// lista; o `CommandArgs` é o que vai virar o argumento no `Enter`).
+/// Ver o comentário do módulo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteMode {
     Search,
-    Arguments {
-        command_name: String,
-        arg_input: String,
-    },
+    Arguments(CommandArgs),
 }
 
 pub struct Palette {
@@ -71,10 +72,27 @@ impl Palette {
     pub fn argument_state(&self) -> Option<(&str, &str)> {
         match &self.mode {
             PaletteMode::Search => None,
-            PaletteMode::Arguments {
-                command_name,
-                arg_input,
-            } => Some((command_name, arg_input)),
+            PaletteMode::Arguments(args) => Some((args.command_name(), args.arg_input())),
+        }
+    }
+
+    /// O `CommandArgs` ativo, só em `PaletteMode::Arguments` — pra
+    /// quem chama (`app.rs`) usar a assinatura/validação/completar
+    /// compartilhados sem reconstruir o tipo a cada vez.
+    pub fn arguments(&self) -> Option<&CommandArgs> {
+        match &self.mode {
+            PaletteMode::Search => None,
+            PaletteMode::Arguments(args) => Some(args),
+        }
+    }
+
+    /// A versão mutável de `arguments` — pra `App::active_arguments_mut`
+    /// completar (`Tab`) ou recuperar do histórico (`Up`/`Down`) sem
+    /// trocar de modo.
+    pub fn arguments_mut(&mut self) -> Option<&mut CommandArgs> {
+        match &mut self.mode {
+            PaletteMode::Search => None,
+            PaletteMode::Arguments(args) => Some(args),
         }
     }
 
@@ -85,20 +103,17 @@ impl Palette {
     /// com `arg_input` vazio; terminar de digitar o espaço à mão
     /// entra com o que já tinha depois dele).
     pub fn enter_arguments(&mut self, command_name: String, arg_input: String) {
-        self.mode = PaletteMode::Arguments {
-            command_name,
-            arg_input,
-        };
+        self.mode = PaletteMode::Arguments(CommandArgs::new(command_name, arg_input));
     }
 
     /// Volta pro modo de busca, preservando o nome do comando como
     /// `query` — backspace no início do argumento (nada mais pra
     /// apagar ali) volta a editar o nome em vez de não fazer nada.
     fn exit_arguments(&mut self, recent: &[String]) {
-        let PaletteMode::Arguments { command_name, .. } = &self.mode else {
+        let PaletteMode::Arguments(args) = &self.mode else {
             return;
         };
-        self.query = command_name.clone();
+        self.query = args.command_name().to_string();
         self.mode = PaletteMode::Search;
         self.rerank(recent);
     }
@@ -109,7 +124,7 @@ impl Palette {
                 self.query.push(c);
                 self.rerank(recent);
             }
-            PaletteMode::Arguments { arg_input, .. } => arg_input.push(c),
+            PaletteMode::Arguments(args) => args.push_char(c),
         }
     }
 
@@ -118,12 +133,15 @@ impl Palette {
             PaletteMode::Search => {
                 self.query.pop();
                 self.rerank(recent);
+                return;
             }
-            PaletteMode::Arguments { arg_input, .. } if !arg_input.is_empty() => {
-                arg_input.pop();
+            PaletteMode::Arguments(args) => {
+                if args.backspace() {
+                    return;
+                }
             }
-            PaletteMode::Arguments { .. } => self.exit_arguments(recent),
         }
+        self.exit_arguments(recent);
     }
 
     /// Move a seleção por `delta` posições (negativo = pra cima),

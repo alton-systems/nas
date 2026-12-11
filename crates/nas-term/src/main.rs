@@ -1,6 +1,7 @@
 //! Binário do nas: interface ratatui/crossterm e loop de eventos.
 
 mod app;
+mod command_line;
 mod file_selector;
 mod history_cli;
 mod hook;

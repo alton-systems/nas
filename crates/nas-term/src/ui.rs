@@ -11,6 +11,7 @@ use ratatui::widgets::Paragraph;
 use nas_keys::{CatalogEntry, Key, ModalState, PendingHint};
 
 use crate::app::{App, Overlay, PromptKind, ReviewPicker, buffer_name, format_author};
+use crate::command_line::{CommandLine, CommandLineMode};
 use crate::file_selector::FileSelector;
 use crate::palette::Palette;
 
@@ -98,7 +99,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, status_area, app);
     draw_echo_area(frame, echo_area, &echo_lines);
 
-    if app.prompt.is_some() {
+    if app.command_line.is_some() {
+        place_command_line_cursor(frame, echo_area, app);
+    } else if app.prompt.is_some() {
         place_prompt_cursor(frame, echo_area, app);
     } else {
         place_cursor(frame, content_area, app, &visual_rows);
@@ -659,13 +662,17 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(position_text).style(style), position_area);
 }
 
-/// O que a echo area mostra agora — prompt, mensagem ou dica de
-/// verbo/prefixo/unidade pendente, nessa ordem de prioridade; vazia
-/// (nenhuma linha) se não há nada a dizer, o que `draw` interpreta
-/// como uma linha em branco (docs/keys.md regra 8). `width` é o que
-/// `which_key_lines` usa pra decidir se cabe numa linha só ou precisa
-/// crescer em colunas.
+/// O que a echo area mostra agora — linha de comando direta, prompt,
+/// mensagem ou dica de verbo/prefixo/unidade pendente, nessa ordem de
+/// prioridade; vazia (nenhuma linha) se não há nada a dizer, o que
+/// `draw` interpreta como uma linha em branco (docs/keys.md regra 8).
+/// `width` é o que `which_key_lines` usa pra decidir se cabe numa
+/// linha só ou precisa crescer em colunas.
 fn echo_area_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    if let Some(command_line) = &app.command_line {
+        return command_line_lines(app, command_line);
+    }
+
     if let Some(prompt) = &app.prompt {
         let label = prompt_label(app, prompt.kind);
         return vec![Line::from(format!("{label}: {}", prompt.input))];
@@ -887,6 +894,76 @@ fn place_cursor(frame: &mut Frame, content_area: Rect, app: &App, rows: &[crate:
 
 fn number_width(n: usize) -> usize {
     n.to_string().len()
+}
+
+/// A linha de comando direta (`/`, docs/decisions/0014-linha-de-
+/// comando-direta.md) na echo area — nunca em tela cheia, ao
+/// contrário da paleta: o texto do buffer continua visível por cima.
+/// A lista de candidatos do `Tab` (modo `Name`, mais de um candidato)
+/// vem **antes** da linha de entrada — ela sempre fica por último,
+/// encostada embaixo, no estilo Helix — e um erro/aviso
+/// (`App::status_message`, ex.: "comando desconhecido" ou "Número de
+/// linha inválido.") entra entre os dois quando houver algum.
+fn command_line_lines(app: &App, command_line: &CommandLine) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match command_line.mode() {
+        CommandLineMode::Name { completions, .. } => {
+            lines.extend(completions.iter().map(|name| Line::from(name.clone())));
+        }
+        CommandLineMode::Arguments(args) => {
+            if let Some(signature) = args.signature() {
+                lines.push(Line::from(Span::styled(
+                    signature,
+                    Style::default().add_modifier(Modifier::DIM),
+                )));
+            }
+        }
+        CommandLineMode::Steel(_) | CommandLineMode::Shell(_) | CommandLineMode::Ai(_) => {}
+    }
+    if let Some(message) = app.status_message() {
+        lines.push(Line::from(Span::styled(
+            message.to_string(),
+            Style::default().fg(HINT_DESTRUCTIVE_COLOR),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        command_line_display_text(command_line),
+        Style::default().add_modifier(Modifier::BOLD),
+    )));
+    lines
+}
+
+/// O texto da linha de entrada em si — sempre com o `/` que a abriu
+/// na frente, mesmo que o sinal de cada submodo (`(`/`!`/`?`) já
+/// tenha sido digitado e decidido o modo (`CommandLine::push_char`
+/// não guarda o sinal, só o texto depois dele — ver o comentário de
+/// `CommandLineMode`). Reaproveitado por `place_command_line_cursor`
+/// pra medir onde o cursor cai.
+fn command_line_display_text(command_line: &CommandLine) -> String {
+    match command_line.mode() {
+        CommandLineMode::Name { typed, .. } => format!("/{typed}"),
+        CommandLineMode::Arguments(args) => {
+            format!("/{} {}", args.command_name(), args.arg_input())
+        }
+        CommandLineMode::Steel(text) => format!("/({text}"),
+        CommandLineMode::Shell(text) => format!("/!{text}"),
+        CommandLineMode::Ai(text) => format!("/?{text}"),
+    }
+}
+
+/// Mesmo papel de `place_prompt_cursor`, pra linha de comando direta
+/// — só que `echo_area` pode ter mais de uma linha agora (a lista de
+/// candidatos do `Tab`, acima), então o cursor mira a **última**
+/// linha (`echo_area.y + echo_area.height - 1`), não `echo_area.y`
+/// fixo.
+fn place_command_line_cursor(frame: &mut Frame, echo_area: Rect, app: &App) {
+    let Some(command_line) = &app.command_line else {
+        return;
+    };
+    let text_len = command_line_display_text(command_line).chars().count();
+    let x = echo_area.x + (text_len as u16).min(echo_area.width.saturating_sub(1));
+    let y = echo_area.y + echo_area.height.saturating_sub(1);
+    frame.set_cursor_position((x, y));
 }
 
 /// Posiciona o cursor do terminal no fim do texto digitado na linha de
@@ -1747,6 +1824,66 @@ mod tests {
         for c in "proximo caractere".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
+
+        let rendered = render_to_string(&mut app, 50, 6);
+        insta::assert_snapshot!(rendered);
+    }
+
+    /// docs/decisions/0014-linha-de-comando-direta.md — `/` abre a
+    /// linha de comando direta na echo area, sem tela cheia: o texto
+    /// do buffer continua visível por cima (ao contrário da paleta).
+    #[test]
+    fn tela_com_linha_de_comando_direta_vazia() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut document = Document::empty();
+        for ch in "ola mundo".chars() {
+            document.insert_char(ch);
+        }
+        let mut app = App::with_layout(document, Layout::Qwerty);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+
+        let rendered = render_to_string(&mut app, 50, 6);
+        insta::assert_snapshot!(rendered);
+    }
+
+    /// A lista de candidatos do último `Tab` (modo `Name`, mais de um
+    /// candidato) aparece **acima** da linha de entrada, no estilo
+    /// Helix — a linha de entrada sempre fica por último, encostada
+    /// embaixo.
+    #[test]
+    fn tela_com_linha_de_comando_direta_e_candidatos_do_tab() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for c in "check".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+        let rendered = render_to_string(&mut app, 50, 10);
+        insta::assert_snapshot!(rendered);
+    }
+
+    /// Modo de argumentos com um erro de validação (`goto-line` com
+    /// um texto que não é número) — mostra o erro na mesma linha, sem
+    /// fechar a linha de comando (docs/decisions/0013-linha-de-
+    /// comando.md item 1, reaproveitado pela linha de comando direta).
+    #[test]
+    fn tela_com_linha_de_comando_direta_em_modo_de_argumentos_com_erro() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut document = Document::empty();
+        for ch in "um\ndois\ntres".chars() {
+            document.insert_char(ch);
+        }
+        let mut app = App::with_layout(document, Layout::Qwerty);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for c in "goto-line abc".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         let rendered = render_to_string(&mut app, 50, 6);
         insta::assert_snapshot!(rendered);
