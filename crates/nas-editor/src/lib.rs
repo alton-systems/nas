@@ -7,4 +7,4 @@
 
 mod document;
 
-pub use document::{Document, OpenError, Position, RegionObject, TextChange};
+pub use document::{Cursor, Document, OpenError, Position, RegionObject, TextChange};

@@ -2,8 +2,8 @@
 //!
 //! Este é o único módulo do crate que importa `helix_core` diretamente — ver
 //! docs/decisions/0001-helix-como-biblioteca.md. O resto do nas (nas-term,
-//! nas-keys) só vê os tipos definidos aqui (`Document`, `Position`), nunca
-//! `helix_core::Rope`, `Transaction` ou `History`.
+//! nas-keys) só vê os tipos definidos aqui (`Document`, `Cursor`,
+//! `Position`), nunca `helix_core::Rope`, `Transaction` ou `History`.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -60,6 +60,68 @@ impl From<OpenError> for io::Error {
 pub struct Position {
     pub line: usize,
     pub column: usize,
+}
+
+/// A window's cursor over a `Document`: where it sits, and the other end
+/// of an active selection, if any. Pulled out of `Document` so that two
+/// windows can show the same buffer with independent cursors/selections
+/// (docs/decisions/0015-janelas.md §1) — `Document` still owns the rope
+/// and every movement/editing *computation* (ADR 0001 keeps helix-core
+/// isolated behind it); `Cursor` just carries the per-window state that
+/// used to live as two fields directly on `Document`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Cursor {
+    pub position: usize,
+    /// Mirrors `Document`'s old `selection_anchor` field, per-window now.
+    pub selection_anchor: Option<usize>,
+}
+
+impl Cursor {
+    /// A cursor at the very start of a document, with no selection.
+    pub fn at_start() -> Self {
+        Self::default()
+    }
+
+    /// Maps this cursor through a [`TextChange`] that happened on the
+    /// `Document` it points at, so a window that did **not** perform the
+    /// edit keeps pointing at the same logical place afterward (the
+    /// editing window's own cursor is updated directly by whichever
+    /// `Document` method performed the edit — this is only for every
+    /// *other* window on the same buffer; see
+    /// docs/decisions/0015-janelas.md §1).
+    ///
+    /// Rule: a position strictly before `change.from` is unaffected. A
+    /// position at or after `change.to` shifts by the same amount the
+    /// text grew or shrank (`inserted.len() - removed.len()`, in
+    /// characters). A position *inside* the edited range — including
+    /// exactly at `change.from`, i.e. a cursor that was sitting right
+    /// where someone else just inserted or deleted text — collapses to
+    /// `change.from`: it did not "survive" inside the edit, so it ends up
+    /// right before whatever replaced that range, consistent with how
+    /// `Document::delete_region`/`replace_region` already place a
+    /// *local* cursor at `from` after editing. This is deliberately
+    /// different from the editing window's own cursor, which (for an
+    /// insertion at its own position) moves *after* what it just typed —
+    /// that forward-moving behavior comes from the direct `&mut Cursor`
+    /// path in `Document::insert_char`/`insert_newline`, not from this
+    /// function.
+    pub fn after_change(self, change: &TextChange) -> Self {
+        let inserted_chars = change.inserted.chars().count();
+        let removed_chars = change.removed.chars().count();
+        let map = |pos: usize| -> usize {
+            if pos <= change.from {
+                pos
+            } else if pos >= change.to {
+                pos - removed_chars + inserted_chars
+            } else {
+                change.from
+            }
+        };
+        Cursor {
+            position: map(self.position),
+            selection_anchor: self.selection_anchor.map(map),
+        }
+    }
 }
 
 /// O objeto de um verbo (ver `nas_keys::Object`, docs/keys.md §4.3):
@@ -140,15 +202,13 @@ fn describe_transaction(before: &Rope, transaction: &Transaction) -> TextChange 
     }
 }
 
-/// Um buffer de texto editável, com desfazer.
+/// Um buffer de texto editável, com desfazer. Não guarda mais cursor
+/// nem seleção (ver [`Cursor`], extraído por docs/decisions/0015-
+/// janelas.md §1 pra permitir mais de uma janela sobre o mesmo
+/// documento): todo método que lia/mutava isso agora recebe um
+/// `&Cursor`/`&mut Cursor` explícito, de quem chama.
 pub struct Document {
     rope: Rope,
-    cursor: usize,
-    /// Onde a seleção começou (`set-mark-command`) — `None` quando não
-    /// há seleção ativa. O cursor é a outra ponta; mover o cursor
-    /// normalmente estende a seleção, sem precisar de nenhum estado
-    /// extra, igual ao helix_core::Selection/Range de duas pontas.
-    selection_anchor: Option<usize>,
     history: history::History,
     path: Option<PathBuf>,
     modified: bool,
@@ -184,7 +244,11 @@ pub struct Document {
     /// `Document` já sofreu — cresce 1 a cada `TextChange` empilhado
     /// aqui, nunca reiniciado por `take_pending_changes`, pra quem
     /// consome poder confirmar que não perdeu nenhuma no caminho
-    /// (`revision_antes + mudanças.len() == revision_depois`).
+    /// (`revision_antes + mudanças.len() == revision_depois`). A
+    /// mesma fila agora também alimenta o ajuste de cursor das
+    /// janelas que não editaram (docs/decisions/0015-janelas.md §1,
+    /// `Cursor::after_change`) — um único percurso serve os dois
+    /// consumidores.
     pending_changes: Vec<TextChange>,
     revision: u64,
 }
@@ -194,8 +258,6 @@ impl Document {
     pub fn empty() -> Self {
         Self {
             rope: Rope::new(),
-            cursor: 0,
-            selection_anchor: None,
             history: history::History::default(),
             path: None,
             modified: false,
@@ -238,8 +300,6 @@ impl Document {
         tracing::info!(path = %path.display(), "documento aberto");
         Ok(Self {
             rope,
-            cursor: 0,
-            selection_anchor: None,
             history: history::History::default(),
             path: Some(path.to_path_buf()),
             modified: false,
@@ -354,7 +414,10 @@ impl Document {
     /// igual (nesse caso só atualiza o registro interno). O buffer
     /// passa a corresponder ao disco, então fica como não-modificado
     /// — diferente de `replace_all` sozinho (usado por restaurar um
-    /// checkpoint, que ainda salva depois).
+    /// checkpoint, que ainda salva depois). Quem chama é responsável
+    /// por posicionar cada janela sobre este buffer com
+    /// `Cursor::after_change` a partir do `TextChange` devolvido —
+    /// `reload` em si não toca em nenhum cursor.
     pub fn reload(&mut self) -> io::Result<Option<TextChange>> {
         let Some(path) = self.path.clone() else {
             return Ok(None);
@@ -371,7 +434,15 @@ impl Document {
             self.modified = false;
             return Ok(None);
         }
-        let change = self.replace_all(&content);
+        // Goes through the normal `apply()` path (via `replace_all`), same
+        // as before `Cursor` was pulled out of `Document` — a reload is
+        // still undoable with `u`. `reload` has no single window of its
+        // own, so it drives the edit with a throwaway `Cursor`: nothing
+        // reads its position back here, and every real window watching
+        // this buffer is repositioned by the caller afterward through
+        // `Cursor::after_change` on the returned `TextChange`.
+        let mut scratch = Cursor::at_start();
+        let change = self.replace_all(&mut scratch, &content);
         self.modified = false;
         Ok(Some(change))
     }
@@ -486,80 +557,76 @@ impl Document {
         Cow::from(self.rope.slice(start..end))
     }
 
-    /// Linha e coluna (em caracteres) do cursor, 0-indexadas.
-    pub fn cursor_position(&self) -> Position {
-        let line = self.rope.char_to_line(self.cursor);
+    /// Linha e coluna (em caracteres) de `cursor`, 0-indexadas.
+    pub fn cursor_position(&self, cursor: &Cursor) -> Position {
+        let line = self.rope.char_to_line(cursor.position);
         let line_start = self.rope.line_to_char(line);
-        let column = grapheme_count(&self.rope, line_start, self.cursor);
+        let column = grapheme_count(&self.rope, line_start, cursor.position);
         Position { line, column }
     }
 
-    /// Coluna visual (em células de terminal) do cursor na linha atual —
+    /// Coluna visual (em células de terminal) de `cursor` na linha atual —
     /// difere da coluna em caracteres quando há caracteres largos (CJK,
     /// emoji) antes do cursor.
-    pub fn cursor_visual_column(&self) -> usize {
-        let line = self.rope.char_to_line(self.cursor);
+    pub fn cursor_visual_column(&self, cursor: &Cursor) -> usize {
+        let line = self.rope.char_to_line(cursor.position);
         let line_start = self.rope.line_to_char(line);
-        grapheme_width_between(&self.rope, line_start, self.cursor)
+        grapheme_width_between(&self.rope, line_start, cursor.position)
     }
 
-    pub fn move_left(&mut self) {
-        self.cursor = graphemes::prev_grapheme_boundary(self.rope.slice(..), self.cursor);
+    pub fn move_left(&mut self, cursor: &mut Cursor) {
+        cursor.position = graphemes::prev_grapheme_boundary(self.rope.slice(..), cursor.position);
     }
 
-    pub fn move_right(&mut self) {
-        self.cursor = graphemes::next_grapheme_boundary(self.rope.slice(..), self.cursor);
+    pub fn move_right(&mut self, cursor: &mut Cursor) {
+        cursor.position = graphemes::next_grapheme_boundary(self.rope.slice(..), cursor.position);
     }
 
-    pub fn move_up(&mut self) {
-        let line = self.rope.char_to_line(self.cursor);
+    pub fn move_up(&mut self, cursor: &mut Cursor) {
+        let line = self.rope.char_to_line(cursor.position);
         if line == 0 {
             return;
         }
-        self.move_to_visual_column_on_line(line - 1, self.cursor_visual_column());
+        let target_column = self.cursor_visual_column(cursor);
+        self.move_to_visual_column_on_line(cursor, line - 1, target_column);
     }
 
-    pub fn move_down(&mut self) {
-        let line = self.rope.char_to_line(self.cursor);
+    pub fn move_down(&mut self, cursor: &mut Cursor) {
+        let line = self.rope.char_to_line(cursor.position);
         if line + 1 >= self.rope.len_lines() {
             return;
         }
-        self.move_to_visual_column_on_line(line + 1, self.cursor_visual_column());
+        let target_column = self.cursor_visual_column(cursor);
+        self.move_to_visual_column_on_line(cursor, line + 1, target_column);
     }
 
     /// Vai para o início da linha atual (coluna 0), como `beginning-of-line`.
-    pub fn move_to_line_start(&mut self) {
-        let line = self.rope.char_to_line(self.cursor);
-        self.cursor = self.rope.line_to_char(line);
+    pub fn move_to_line_start(&mut self, cursor: &mut Cursor) {
+        let line = self.rope.char_to_line(cursor.position);
+        cursor.position = self.rope.line_to_char(line);
     }
 
     /// Vai para o fim da linha atual, antes do terminador de linha, como
     /// `end-of-line`.
-    pub fn move_to_line_end(&mut self) {
-        let line = self.rope.char_to_line(self.cursor);
-        self.cursor = line_ending::line_end_char_index(&self.rope.slice(..), line);
+    pub fn move_to_line_end(&mut self, cursor: &mut Cursor) {
+        let line = self.rope.char_to_line(cursor.position);
+        cursor.position = line_ending::line_end_char_index(&self.rope.slice(..), line);
     }
 
     /// Vai para o início do buffer, como `beginning-of-buffer`.
-    pub fn move_to_buffer_start(&mut self) {
-        self.cursor = 0;
+    pub fn move_to_buffer_start(&mut self, cursor: &mut Cursor) {
+        cursor.position = 0;
     }
 
     /// Vai para o fim do buffer, como `end-of-buffer`.
-    pub fn move_to_buffer_end(&mut self) {
-        self.cursor = self.rope.len_chars();
+    pub fn move_to_buffer_end(&mut self, cursor: &mut Cursor) {
+        cursor.position = self.rope.len_chars();
     }
 
-    /// Posição do cursor em caracteres, desde o início do documento —
-    /// para guardar/restaurar de onde uma busca começou.
-    pub fn cursor_offset(&self) -> usize {
-        self.cursor
-    }
-
-    /// Move o cursor para uma posição em caracteres, sem passar do fim
+    /// Move `cursor` para uma posição em caracteres, sem passar do fim
     /// do documento.
-    pub fn set_cursor(&mut self, offset: usize) {
-        self.cursor = offset.min(self.rope.len_chars());
+    pub fn set_cursor(&self, cursor: &mut Cursor, offset: usize) {
+        cursor.position = offset.min(self.rope.len_chars());
     }
 
     /// Acha a primeira ocorrência de `query` a partir de `from`
@@ -585,48 +652,49 @@ impl Document {
     /// Marca o início de uma seleção no cursor atual — como
     /// `set-mark-command`. Mover o cursor depois disso estende a
     /// seleção; chamar de novo move a marca pro cursor atual.
-    pub fn start_selection(&mut self) {
-        self.selection_anchor = Some(self.cursor);
+    pub fn start_selection(&self, cursor: &mut Cursor) {
+        cursor.selection_anchor = Some(cursor.position);
     }
 
     /// Seleciona o documento inteiro — como `mark-whole-buffer`.
-    pub fn select_all(&mut self) {
-        self.selection_anchor = Some(0);
-        self.cursor = self.rope.len_chars();
+    pub fn select_all(&mut self, cursor: &mut Cursor) {
+        cursor.selection_anchor = Some(0);
+        cursor.position = self.rope.len_chars();
     }
 
-    /// Descarta a seleção ativa, se houver.
-    pub fn clear_selection(&mut self) {
-        self.selection_anchor = None;
+    /// Descarta a seleção ativa de `cursor`, se houver.
+    pub fn clear_selection(&self, cursor: &mut Cursor) {
+        cursor.selection_anchor = None;
     }
 
-    /// Início e fim (em caracteres, start ≤ end) da seleção ativa, se
-    /// houver uma.
-    pub fn selection_range(&self) -> Option<(usize, usize)> {
-        self.selection_anchor.map(|anchor| {
-            if anchor <= self.cursor {
-                (anchor, self.cursor)
+    /// Início e fim (em caracteres, start ≤ end) da seleção ativa de
+    /// `cursor`, se houver uma.
+    pub fn selection_range(&self, cursor: &Cursor) -> Option<(usize, usize)> {
+        cursor.selection_anchor.map(|anchor| {
+            if anchor <= cursor.position {
+                (anchor, cursor.position)
             } else {
-                (self.cursor, anchor)
+                (cursor.position, anchor)
             }
         })
     }
 
-    /// O texto selecionado, se houver uma seleção (mesmo que vazia).
-    pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection_range()?;
+    /// O texto selecionado por `cursor`, se houver uma seleção (mesmo que
+    /// vazia).
+    pub fn selected_text(&self, cursor: &Cursor) -> Option<String> {
+        let (start, end) = self.selection_range(cursor)?;
         Some(self.rope.slice(start..end).to_string())
     }
 
-    /// Apaga o texto selecionado e descarta a seleção — como
+    /// Apaga o texto selecionado por `cursor` e descarta a seleção — como
     /// `kill-region`. Não faz nada se não houver seleção.
-    pub fn delete_selection(&mut self) {
-        let Some((start, end)) = self.selection_range() else {
+    pub fn delete_selection(&mut self, cursor: &mut Cursor) {
+        let Some((start, end)) = self.selection_range(cursor) else {
             return;
         };
-        self.delete_range(start, end);
-        self.cursor = start;
-        self.selection_anchor = None;
+        self.delete_range(cursor, start, end);
+        cursor.position = start;
+        cursor.selection_anchor = None;
     }
 
     /// Posição absoluta (em caracteres) do início da linha `idx` — para
@@ -639,100 +707,104 @@ impl Document {
     /// Vai para o início da linha `line` (1-indexada, como a maioria dos
     /// editores mostra o número de linha) — como `goto-line`. Números
     /// fora do documento vão para a primeira ou última linha.
-    pub fn goto_line(&mut self, line: usize) {
+    pub fn goto_line(&mut self, cursor: &mut Cursor, line: usize) {
         let target = line.saturating_sub(1).min(self.rope.len_lines() - 1);
-        self.cursor = self.rope.line_to_char(target);
+        cursor.position = self.rope.line_to_char(target);
     }
 
     /// Vai para o próximo limite de palavra — como `forward-word`.
-    pub fn move_word_forward(&mut self) {
-        self.cursor = self.next_word_boundary(self.cursor);
+    pub fn move_word_forward(&mut self, cursor: &mut Cursor) {
+        cursor.position = self.next_word_boundary(cursor.position);
     }
 
     /// Vai para o limite de palavra anterior — como `backward-word`.
-    pub fn move_word_backward(&mut self) {
-        self.cursor = self.prev_word_boundary(self.cursor);
+    pub fn move_word_backward(&mut self, cursor: &mut Cursor) {
+        cursor.position = self.prev_word_boundary(cursor.position);
     }
 
     /// Vai para o início do próximo parágrafo (a primeira linha não
     /// vazia depois de uma linha vazia) — como `forward-paragraph`.
-    pub fn move_paragraph_forward(&mut self) {
-        self.cursor = self.adjacent_paragraph_boundary(true);
+    pub fn move_paragraph_forward(&mut self, cursor: &mut Cursor) {
+        cursor.position = self.adjacent_paragraph_boundary(cursor, true);
     }
 
     /// Vai para o início do parágrafo anterior — como `backward-paragraph`.
-    pub fn move_paragraph_backward(&mut self) {
-        self.cursor = self.adjacent_paragraph_boundary(false);
+    pub fn move_paragraph_backward(&mut self, cursor: &mut Cursor) {
+        cursor.position = self.adjacent_paragraph_boundary(cursor, false);
     }
 
     /// A região (início, fim — início ≤ fim, em caracteres) que `object`
-    /// descreve a partir do cursor atual — docs/keys.md §4.3. Pura: não
+    /// descreve a partir de `cursor` — docs/keys.md §4.3. Pura: não
     /// move o cursor nem altera o documento, então serve tanto pra
     /// apagar/recortar (via [`Document::delete_region`]) quanto pra
     /// copiar (via [`Document::text_in`], sem apagar nada).
-    pub fn region_for(&self, object: RegionObject) -> (usize, usize) {
+    pub fn region_for(&self, cursor: &Cursor, object: RegionObject) -> (usize, usize) {
+        let pos = cursor.position;
         match object {
             RegionObject::CharLeft => (
-                graphemes::prev_grapheme_boundary(self.rope.slice(..), self.cursor),
-                self.cursor,
+                graphemes::prev_grapheme_boundary(self.rope.slice(..), pos),
+                pos,
             ),
             RegionObject::CharRight => (
-                self.cursor,
-                graphemes::next_grapheme_boundary(self.rope.slice(..), self.cursor),
+                pos,
+                graphemes::next_grapheme_boundary(self.rope.slice(..), pos),
             ),
-            RegionObject::LineStart => (self.rope.line_to_char(self.current_line()), self.cursor),
+            RegionObject::LineStart => (self.rope.line_to_char(self.current_line(cursor)), pos),
             RegionObject::LineEnd => (
-                self.cursor,
-                line_ending::line_end_char_index(&self.rope.slice(..), self.current_line()),
+                pos,
+                line_ending::line_end_char_index(&self.rope.slice(..), self.current_line(cursor)),
             ),
-            RegionObject::WordBackward => (self.prev_word_boundary(self.cursor), self.cursor),
-            RegionObject::WordForward => (self.cursor, self.next_word_boundary(self.cursor)),
+            RegionObject::WordBackward => (self.prev_word_boundary(pos), pos),
+            RegionObject::WordForward => (pos, self.next_word_boundary(pos)),
             RegionObject::LineDown => {
-                self.line_region(self.current_line(), self.current_line() + 1)
+                self.line_region(self.current_line(cursor), self.current_line(cursor) + 1)
             }
-            RegionObject::LineUp => {
-                self.line_region(self.current_line().saturating_sub(1), self.current_line())
-            }
+            RegionObject::LineUp => self.line_region(
+                self.current_line(cursor).saturating_sub(1),
+                self.current_line(cursor),
+            ),
             RegionObject::BufferEnd => {
-                self.line_region(self.current_line(), self.rope.len_lines() - 1)
+                self.line_region(self.current_line(cursor), self.rope.len_lines() - 1)
             }
-            RegionObject::BufferStart => self.line_region(0, self.current_line()),
+            RegionObject::BufferStart => self.line_region(0, self.current_line(cursor)),
             RegionObject::ParagraphForward => {
                 let target = self
                     .rope
-                    .char_to_line(self.adjacent_paragraph_boundary(true));
-                self.line_region(self.current_line(), target)
+                    .char_to_line(self.adjacent_paragraph_boundary(cursor, true));
+                self.line_region(self.current_line(cursor), target)
             }
             RegionObject::ParagraphBackward => {
                 let target = self
                     .rope
-                    .char_to_line(self.adjacent_paragraph_boundary(false));
-                self.line_region(target, self.current_line())
+                    .char_to_line(self.adjacent_paragraph_boundary(cursor, false));
+                self.line_region(target, self.current_line(cursor))
             }
-            RegionObject::CurrentLine => self.line_region(self.current_line(), self.current_line()),
+            RegionObject::CurrentLine => {
+                self.line_region(self.current_line(cursor), self.current_line(cursor))
+            }
             RegionObject::WholeBuffer => (0, self.rope.len_chars()),
         }
     }
 
     /// O texto entre `from` e `to` (em caracteres), sem alterar o
-    /// documento nem o cursor — para copiar uma região.
+    /// documento nem nenhum cursor — para copiar uma região.
     pub fn text_in(&self, from: usize, to: usize) -> String {
         self.rope.slice(from..to).to_string()
     }
 
     /// Apaga o texto entre `from` e `to` (em caracteres) e devolve o
     /// que foi apagado, para quem chama copiar pra área de
-    /// transferência — para apagar ou recortar uma região. O cursor
+    /// transferência — para apagar ou recortar uma região. `cursor`
     /// vai para `from`.
-    pub fn delete_region(&mut self, from: usize, to: usize) -> String {
+    pub fn delete_region(&mut self, cursor: &mut Cursor, from: usize, to: usize) -> String {
         let text = self.rope.slice(from..to).to_string();
-        self.delete_range(from, to);
-        self.cursor = from;
+        self.delete_range(cursor, from, to);
+        cursor.position = from;
         text
     }
 
-    fn current_line(&self) -> usize {
-        self.rope.char_to_line(self.cursor)
+    fn current_line(&self, cursor: &Cursor) -> usize {
+        self.rope.char_to_line(cursor.position)
     }
 
     /// Linhas inteiras de `line_a` até `line_b` (em qualquer ordem),
@@ -780,11 +852,12 @@ impl Document {
         self.rope.line_to_char(line) == line_ending::line_end_char_index(&self.rope.slice(..), line)
     }
 
-    /// Posição do início do parágrafo adjacente (`forward`: o próximo;
-    /// senão, o anterior) — um parágrafo termina numa linha vazia.
-    fn adjacent_paragraph_boundary(&self, forward: bool) -> usize {
+    /// Posição do início do parágrafo adjacente a `cursor` (`forward`: o
+    /// próximo; senão, o anterior) — um parágrafo termina numa linha
+    /// vazia.
+    fn adjacent_paragraph_boundary(&self, cursor: &Cursor, forward: bool) -> usize {
         let total = self.rope.len_lines();
-        let mut line = self.rope.char_to_line(self.cursor);
+        let mut line = self.rope.char_to_line(cursor.position);
         if forward {
             while line < total && !self.is_line_blank(line) {
                 line += 1;
@@ -821,28 +894,33 @@ impl Document {
             .eq(query.iter().copied())
     }
 
-    fn move_to_visual_column_on_line(&mut self, line: usize, target_column: usize) {
+    fn move_to_visual_column_on_line(
+        &mut self,
+        cursor: &mut Cursor,
+        line: usize,
+        target_column: usize,
+    ) {
         let line_start = self.rope.line_to_char(line);
         let line_end = line_ending::line_end_char_index(&self.rope.slice(..), line);
-        self.cursor = self.char_offset_for_visual_column(line_start, line_end, target_column);
+        cursor.position = self.char_offset_for_visual_column(line_start, line_end, target_column);
     }
 
     /// Insere uma quebra de linha no estilo do arquivo aberto (CRLF se o
     /// arquivo já usava CRLF, LF por padrão em buffers novos).
-    pub fn insert_newline(&mut self) {
-        let selection = Selection::point(self.cursor);
+    pub fn insert_newline(&mut self, cursor: &mut Cursor) {
+        let selection = Selection::point(cursor.position);
         let original = history::State {
             doc: self.rope.clone(),
             selection: selection.clone(),
         };
         let text: Tendril = self.line_ending.as_str().into();
         let transaction = Transaction::insert(&self.rope, &selection, text);
-        self.apply(transaction, original);
-        self.cursor = graphemes::next_grapheme_boundary(self.rope.slice(..), self.cursor);
+        self.apply(cursor, transaction, original);
+        cursor.position = graphemes::next_grapheme_boundary(self.rope.slice(..), cursor.position);
     }
 
-    pub fn insert_char(&mut self, ch: char) {
-        let selection = Selection::point(self.cursor);
+    pub fn insert_char(&mut self, cursor: &mut Cursor, ch: char) {
+        let selection = Selection::point(cursor.position);
         let original = history::State {
             doc: self.rope.clone(),
             selection: selection.clone(),
@@ -850,61 +928,67 @@ impl Document {
         let mut text = Tendril::new();
         text.push(ch);
         let transaction = Transaction::insert(&self.rope, &selection, text);
-        self.apply(transaction, original);
-        self.cursor = graphemes::next_grapheme_boundary(self.rope.slice(..), self.cursor);
+        self.apply(cursor, transaction, original);
+        cursor.position = graphemes::next_grapheme_boundary(self.rope.slice(..), cursor.position);
     }
 
-    pub fn delete_backward(&mut self) {
-        if self.cursor == 0 {
+    pub fn delete_backward(&mut self, cursor: &mut Cursor) {
+        if cursor.position == 0 {
             return;
         }
-        let from = graphemes::prev_grapheme_boundary(self.rope.slice(..), self.cursor);
-        let to = self.cursor;
-        self.delete_range(from, to);
-        self.cursor = from;
+        let from = graphemes::prev_grapheme_boundary(self.rope.slice(..), cursor.position);
+        let to = cursor.position;
+        self.delete_range(cursor, from, to);
+        cursor.position = from;
     }
 
-    pub fn delete_forward(&mut self) {
-        let to = graphemes::next_grapheme_boundary(self.rope.slice(..), self.cursor);
-        if to == self.cursor {
+    pub fn delete_forward(&mut self, cursor: &mut Cursor) {
+        let to = graphemes::next_grapheme_boundary(self.rope.slice(..), cursor.position);
+        if to == cursor.position {
             return;
         }
-        self.delete_range(self.cursor, to);
+        self.delete_range(cursor, cursor.position, to);
     }
 
-    fn delete_range(&mut self, from: usize, to: usize) {
+    fn delete_range(&mut self, cursor: &mut Cursor, from: usize, to: usize) {
         let original = history::State {
             doc: self.rope.clone(),
-            selection: Selection::point(self.cursor),
+            selection: Selection::point(cursor.position),
         };
         let transaction = Transaction::delete(&self.rope, [(from, to)].into_iter());
-        self.apply(transaction, original);
+        self.apply(cursor, transaction, original);
     }
 
-    fn apply(&mut self, transaction: Transaction, original: history::State) {
+    /// Applies a computed transaction: records the resulting
+    /// [`TextChange`] (for syntax-highlight sync and for mapping every
+    /// *other* window's cursor through `Cursor::after_change`), advances
+    /// `revision`, mutates the rope, commits to the undo history, and
+    /// clears `cursor`'s active selection — any edit invalidates it,
+    /// same as before `Cursor` was pulled out of `Document` (otherwise
+    /// the highlighted selection would keep growing together with the
+    /// typed text).
+    fn apply(&mut self, cursor: &mut Cursor, transaction: Transaction, original: history::State) {
         self.pending_changes
             .push(describe_transaction(&original.doc, &transaction));
         self.revision += 1;
         transaction.apply(&mut self.rope);
         self.history.commit_revision(&transaction, &original);
         self.modified = true;
-        // Qualquer edição invalida uma seleção que estivesse ativa — sem
-        // isso, o destaque continuaria crescendo junto com o texto digitado.
-        self.selection_anchor = None;
+        cursor.selection_anchor = None;
     }
 
     /// Substitui o conteúdo inteiro do buffer por `new_text` — como
     /// restaurar um checkpoint (docs/decisions/0005 §7): passa pelo
     /// `apply()` normal, então entra no desfazer por tecla (`u`) e
     /// devolve o `TextChange` pra journalar com o comando
-    /// `"restore-checkpoint"`. O cursor é mantido se ainda cabe no
+    /// `"restore-checkpoint"`. `cursor` é mantido se ainda cabe no
     /// novo texto, senão vai pro fim.
-    pub fn replace_all(&mut self, new_text: &str) -> TextChange {
+    pub fn replace_all(&mut self, cursor: &mut Cursor, new_text: &str) -> TextChange {
         let old_text = self.rope.to_string();
         let from = 0;
         let to = self.rope.len_chars();
 
-        let selection = Selection::point(self.cursor);
+        let selection = Selection::point(cursor.position);
         let original = history::State {
             doc: self.rope.clone(),
             selection: selection.clone(),
@@ -912,8 +996,8 @@ impl Document {
         let tendril: Tendril = new_text.into();
         let transaction =
             Transaction::change(&self.rope, std::iter::once((from, to, Some(tendril))));
-        self.apply(transaction, original);
-        self.cursor = self.cursor.min(self.rope.len_chars());
+        self.apply(cursor, transaction, original);
+        cursor.position = cursor.position.min(self.rope.len_chars());
 
         TextChange {
             from,
@@ -927,10 +1011,16 @@ impl Document {
     /// (em caracteres) — usado por comandos que editam por busca de
     /// texto exato em vez de reescrever o buffer inteiro
     /// (docs/decisions/0006-ia-trabalha-pelo-nas.md §3).
-    pub fn replace_region(&mut self, from: usize, to: usize, new_text: &str) -> TextChange {
+    pub fn replace_region(
+        &mut self,
+        cursor: &mut Cursor,
+        from: usize,
+        to: usize,
+        new_text: &str,
+    ) -> TextChange {
         let old_text = self.rope.slice(from..to).to_string();
 
-        let selection = Selection::point(self.cursor);
+        let selection = Selection::point(cursor.position);
         let original = history::State {
             doc: self.rope.clone(),
             selection: selection.clone(),
@@ -938,8 +1028,8 @@ impl Document {
         let tendril: Tendril = new_text.into();
         let transaction =
             Transaction::change(&self.rope, std::iter::once((from, to, Some(tendril))));
-        self.apply(transaction, original);
-        self.cursor = self.cursor.min(self.rope.len_chars());
+        self.apply(cursor, transaction, original);
+        cursor.position = cursor.position.min(self.rope.len_chars());
 
         TextChange {
             from,
@@ -950,16 +1040,19 @@ impl Document {
     }
 
     /// Desfaz a última edição, devolvendo o que mudou (pra journalar) —
-    /// `None` se não havia nada a desfazer.
-    pub fn undo(&mut self) -> Option<TextChange> {
+    /// `None` se não havia nada a desfazer. `cursor` é a janela que
+    /// pediu o desfazer; é ela que fica clampada dentro do novo
+    /// tamanho do documento, exatamente como antes do `Cursor` existir
+    /// como tipo separado.
+    pub fn undo(&mut self, cursor: &mut Cursor) -> Option<TextChange> {
         let inversion = self.history.undo()?;
         let change = describe_transaction(&self.rope, inversion);
         self.pending_changes.push(change.clone());
         self.revision += 1;
         inversion.apply(&mut self.rope);
-        self.cursor = self.cursor.min(self.rope.len_chars());
+        cursor.position = cursor.position.min(self.rope.len_chars());
         self.modified = true;
-        self.selection_anchor = None;
+        cursor.selection_anchor = None;
         Some(change)
     }
 }
@@ -1057,31 +1150,32 @@ mod tests {
     #[test]
     fn insere_apaga_e_desfaz_com_transaction_e_history() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert_eq!(doc_text(&doc), "ola mundo");
         assert!(doc.is_modified());
 
         // apaga "mundo" (5 caracteres) com backspace
         for _ in 0.."mundo".chars().count() {
-            doc.delete_backward();
+            doc.delete_backward(&mut cursor);
         }
         assert_eq!(doc_text(&doc), "ola ");
 
         // desfaz as 5 remoções, uma por revisão
         for _ in 0.."mundo".chars().count() {
-            assert!(doc.undo().is_some());
+            assert!(doc.undo(&mut cursor).is_some());
         }
         assert_eq!(doc_text(&doc), "ola mundo");
 
         // desfaz também as 9 inserções, até a raiz do histórico
         for _ in 0.."ola mundo".chars().count() {
-            assert!(doc.undo().is_some());
+            assert!(doc.undo(&mut cursor).is_some());
         }
         assert_eq!(doc_text(&doc), "");
         assert!(
-            doc.undo().is_none(),
+            doc.undo(&mut cursor).is_none(),
             "não há mais nada para desfazer na raiz"
         );
     }
@@ -1089,8 +1183,9 @@ mod tests {
     #[test]
     fn full_text_devolve_o_conteudo_inteiro() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola\nmundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert_eq!(doc.full_text(), "ola\nmundo");
     }
@@ -1098,10 +1193,11 @@ mod tests {
     #[test]
     fn pending_changes_refletem_cada_edicao_e_sao_consumidas_de_uma_vez() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         assert!(doc.take_pending_changes().is_empty());
         assert_eq!(doc.revision(), 0);
 
-        doc.insert_char('a');
+        doc.insert_char(&mut cursor, 'a');
         let changes = doc.take_pending_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!((changes[0].from, changes[0].to), (0, 0));
@@ -1110,13 +1206,13 @@ mod tests {
         // consumida — não aparece de novo sem outra edição.
         assert!(doc.take_pending_changes().is_empty());
 
-        doc.delete_backward();
+        doc.delete_backward(&mut cursor);
         let changes = doc.take_pending_changes();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].removed, "a");
         assert_eq!(doc.revision(), 2);
 
-        doc.undo();
+        doc.undo(&mut cursor);
         assert_eq!(
             doc.take_pending_changes().len(),
             1,
@@ -1133,9 +1229,10 @@ mod tests {
         // (versão anterior) sobrescrevia; `Vec` acumula as duas, em
         // ordem.
         let mut doc = Document::empty();
-        doc.insert_char('a');
-        doc.insert_char('b');
-        doc.insert_char('c');
+        let mut cursor = Cursor::at_start();
+        doc.insert_char(&mut cursor, 'a');
+        doc.insert_char(&mut cursor, 'b');
+        doc.insert_char(&mut cursor, 'c');
 
         let changes = doc.take_pending_changes();
         assert_eq!(changes.len(), 3);
@@ -1148,8 +1245,9 @@ mod tests {
     #[test]
     fn char_to_byte_e_line_to_byte_contam_bytes_nao_caracteres() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "á\nb".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // "á" ocupa 2 bytes em UTF-8; "\n" é o 3º caractere (índice 2
         // em `char_to_byte`), no byte 3.
@@ -1163,10 +1261,11 @@ mod tests {
     #[test]
     fn visual_width_between_e_char_offset_for_visual_column_sao_inversos() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         // "ab猫cd" (5 caracteres) — "猫" é largura 2 (CJK); o resto,
         // largura 1 cada. Larguras acumuladas: a=1 b=2 猫=4 c=5 d=6.
         for ch in "ab猫cd".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert_eq!(doc.visual_width_between(0, 5), 6);
         // Uma coluna alvo que cai *dentro* de um grapheme largo arredonda
@@ -1188,8 +1287,9 @@ mod tests {
         // verdade, um pouco antes dele (o espaço descartado de uma
         // quebra) — nunca um `usize` que estourasse por subtração.
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert_eq!(doc.visual_width_between(5, 3), 0);
     }
@@ -1197,11 +1297,12 @@ mod tests {
     #[test]
     fn replace_all_troca_o_conteudo_e_e_desfazivel() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "velho".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
 
-        let change = doc.replace_all("novo conteudo");
+        let change = doc.replace_all(&mut cursor, "novo conteudo");
         assert_eq!(change.from, 0);
         assert_eq!(change.to, 5); // "velho" tinha 5 caracteres
         assert_eq!(change.removed, "velho");
@@ -1209,30 +1310,29 @@ mod tests {
         assert_eq!(doc_text(&doc), "novo conteudo");
         assert!(doc.is_modified());
 
-        assert!(doc.undo().is_some());
+        assert!(doc.undo(&mut cursor).is_some());
         assert_eq!(doc_text(&doc), "velho");
     }
 
     #[test]
     fn replace_all_mantem_o_cursor_se_ainda_cabe_senao_vai_pro_fim() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.set_cursor(4);
+        doc.set_cursor(&mut cursor, 4);
 
-        doc.replace_all("abc"); // mais curto que a posição 4
+        doc.replace_all(&mut cursor, "abc"); // mais curto que a posição 4
         assert_eq!(
-            doc.cursor_offset(),
-            3,
+            cursor.position, 3,
             "cursor deveria ter sido ajustado pro fim do novo texto"
         );
 
-        doc.set_cursor(1);
-        doc.replace_all("um texto bem mais longo");
+        doc.set_cursor(&mut cursor, 1);
+        doc.replace_all(&mut cursor, "um texto bem mais longo");
         assert_eq!(
-            doc.cursor_offset(),
-            1,
+            cursor.position, 1,
             "cursor que ainda cabe não deveria mudar"
         );
     }
@@ -1316,7 +1416,8 @@ mod tests {
         fs::write(&path, "original").unwrap();
 
         let mut doc = Document::open(&path).expect("abrir deve funcionar");
-        doc.insert_char('X'); // edição local não salva
+        let mut cursor = Cursor::at_start();
+        doc.insert_char(&mut cursor, 'X'); // edição local não salva
         assert!(doc.is_modified());
 
         fs::write(&path, "mudou por fora").unwrap();
@@ -1349,21 +1450,26 @@ mod tests {
     #[test]
     fn undo_devolve_o_text_change_da_edicao_desfeita() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ab".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // desfaz a inserção de 'b' (a segunda revisão)
-        let change = doc.undo().expect("deveria ter algo pra desfazer");
+        let change = doc
+            .undo(&mut cursor)
+            .expect("deveria ter algo pra desfazer");
         assert_eq!(change.from, 1);
         assert_eq!(change.to, 2);
         assert_eq!(change.removed, "b");
         assert_eq!(change.inserted, "");
         assert_eq!(doc_text(&doc), "a");
 
-        doc.insert_char('b');
-        doc.move_to_buffer_start();
-        doc.delete_forward(); // apaga 'a', documento agora é "b"
-        let change = doc.undo().expect("deveria ter algo pra desfazer");
+        doc.insert_char(&mut cursor, 'b');
+        doc.move_to_buffer_start(&mut cursor);
+        doc.delete_forward(&mut cursor); // apaga 'a', documento agora é "b"
+        let change = doc
+            .undo(&mut cursor)
+            .expect("deveria ter algo pra desfazer");
         assert_eq!(change.from, 0);
         assert_eq!(change.to, 0);
         assert_eq!(change.removed, "");
@@ -1374,12 +1480,13 @@ mod tests {
     #[test]
     fn delete_forward_remove_o_caractere_a_frente_do_cursor() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "abc".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_left();
-        doc.move_left();
-        doc.delete_forward(); // remove o "b", que fica entre "a" e "c"
+        doc.move_left(&mut cursor);
+        doc.move_left(&mut cursor);
+        doc.delete_forward(&mut cursor); // remove o "b", que fica entre "a" e "c"
         assert_eq!(doc_text(&doc), "ac");
     }
 
@@ -1389,94 +1496,123 @@ mod tests {
         // caracteres CJK ("日", "本", "語") são 1 caractere mas 2 colunas
         // visuais (confirmado com helix_core::graphemes::grapheme_width).
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         let text = "café 🙂日本語";
         for ch in text.chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert_eq!(doc_text(&doc), text);
 
         let grapheme_count = text.chars().count();
         for _ in 0..grapheme_count {
-            doc.move_left();
+            doc.move_left(&mut cursor);
         }
-        assert_eq!(doc.cursor_position(), Position { line: 0, column: 0 });
-        assert_eq!(doc.cursor_visual_column(), 0);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 0, column: 0 }
+        );
+        assert_eq!(doc.cursor_visual_column(&cursor), 0);
 
         // "café " = 5 caracteres e 5 colunas visuais
         for _ in 0..5 {
-            doc.move_right();
+            doc.move_right(&mut cursor);
         }
-        assert_eq!(doc.cursor_position().column, 5);
-        assert_eq!(doc.cursor_visual_column(), 5);
+        assert_eq!(doc.cursor_position(&cursor).column, 5);
+        assert_eq!(doc.cursor_visual_column(&cursor), 5);
 
         // "🙂" é 1 caractere, mas ocupa 2 colunas visuais
-        doc.move_right();
-        assert_eq!(doc.cursor_position().column, 6);
-        assert_eq!(doc.cursor_visual_column(), 7);
+        doc.move_right(&mut cursor);
+        assert_eq!(doc.cursor_position(&cursor).column, 6);
+        assert_eq!(doc.cursor_visual_column(&cursor), 7);
 
         // "日" também é 1 caractere e ocupa 2 colunas visuais
-        doc.move_right();
-        assert_eq!(doc.cursor_position().column, 7);
-        assert_eq!(doc.cursor_visual_column(), 9);
+        doc.move_right(&mut cursor);
+        assert_eq!(doc.cursor_position(&cursor).column, 7);
+        assert_eq!(doc.cursor_visual_column(&cursor), 9);
     }
 
     #[test]
     fn move_up_e_down_preservam_a_coluna_visual_entre_linhas() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "日本語\nab".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // cursor no fim de "ab" (linha 1, coluna visual 2)
-        assert_eq!(doc.cursor_position(), Position { line: 1, column: 2 });
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 1, column: 2 }
+        );
 
-        doc.move_up();
+        doc.move_up(&mut cursor);
         // na linha 0, coluna visual 2 cai no meio de "本" (que ocupa as
         // colunas 2-3); como não cabe inteiro, o cursor fica antes dele
-        assert_eq!(doc.cursor_position(), Position { line: 0, column: 1 });
-        assert_eq!(doc.cursor_visual_column(), 2);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 0, column: 1 }
+        );
+        assert_eq!(doc.cursor_visual_column(&cursor), 2);
 
-        doc.move_down();
-        assert_eq!(doc.cursor_position(), Position { line: 1, column: 2 });
+        doc.move_down(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 1, column: 2 }
+        );
     }
 
     #[test]
     fn move_to_line_e_buffer_start_end() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "um\ndois\ntres".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // cursor no fim de "tres" (linha 2)
-        doc.move_to_line_start();
-        assert_eq!(doc.cursor_position(), Position { line: 2, column: 0 });
+        doc.move_to_line_start(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 2, column: 0 }
+        );
 
-        doc.move_to_line_end();
-        assert_eq!(doc.cursor_position(), Position { line: 2, column: 4 });
+        doc.move_to_line_end(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 2, column: 4 }
+        );
 
-        doc.move_to_buffer_start();
-        assert_eq!(doc.cursor_position(), Position { line: 0, column: 0 });
+        doc.move_to_buffer_start(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 0, column: 0 }
+        );
 
-        doc.move_to_buffer_end();
-        assert_eq!(doc.cursor_position(), Position { line: 2, column: 4 });
+        doc.move_to_buffer_end(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 2, column: 4 }
+        );
     }
 
     #[test]
     fn cursor_offset_e_set_cursor() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "abc".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        assert_eq!(doc.cursor_offset(), 3);
-        doc.set_cursor(1);
-        assert_eq!(doc.cursor_offset(), 1);
-        doc.set_cursor(100); // além do fim: fica no fim
-        assert_eq!(doc.cursor_offset(), 3);
+        assert_eq!(cursor.position, 3);
+        doc.set_cursor(&mut cursor, 1);
+        assert_eq!(cursor.position, 1);
+        doc.set_cursor(&mut cursor, 100); // além do fim: fica no fim
+        assert_eq!(cursor.position, 3);
     }
 
     #[test]
     fn find_from_acha_a_frente_do_cursor() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo ola de novo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // a primeira ocorrência de "ola" a partir de 4 (depois do primeiro
         // "ola ") é a segunda ocorrência, em "ola de novo"
@@ -1486,8 +1622,9 @@ mod tests {
     #[test]
     fn find_from_da_a_volta_pro_inicio_se_nao_achar_antes_do_fim() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // só há uma ocorrência de "ola", antes de onde a busca começa —
         // dá a volta e encontra no início.
@@ -1497,8 +1634,9 @@ mod tests {
     #[test]
     fn find_from_nao_acha_o_que_nao_existe_ou_consulta_vazia() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert_eq!(doc.find_from(0, "xyz"), None);
         assert_eq!(doc.find_from(0, ""), None);
@@ -1507,58 +1645,62 @@ mod tests {
     #[test]
     fn selecao_estende_com_o_movimento_do_cursor() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        doc.start_selection();
-        assert_eq!(doc.selection_range(), Some((0, 0)));
+        doc.move_to_buffer_start(&mut cursor);
+        doc.start_selection(&mut cursor);
+        assert_eq!(doc.selection_range(&cursor), Some((0, 0)));
 
         for _ in 0..3 {
-            doc.move_right();
+            doc.move_right(&mut cursor);
         }
-        assert_eq!(doc.selection_range(), Some((0, 3)));
-        assert_eq!(doc.selected_text(), Some("ola".to_string()));
+        assert_eq!(doc.selection_range(&cursor), Some((0, 3)));
+        assert_eq!(doc.selected_text(&cursor), Some("ola".to_string()));
     }
 
     #[test]
     fn selecao_funciona_com_a_ancora_depois_do_cursor_tambem() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         // âncora em 9 (fim), cursor volta pro início: intervalo (0, 9)
-        doc.start_selection();
-        doc.move_to_buffer_start();
-        assert_eq!(doc.selection_range(), Some((0, 9)));
-        assert_eq!(doc.selected_text(), Some("ola mundo".to_string()));
+        doc.start_selection(&mut cursor);
+        doc.move_to_buffer_start(&mut cursor);
+        assert_eq!(doc.selection_range(&cursor), Some((0, 9)));
+        assert_eq!(doc.selected_text(&cursor), Some("ola mundo".to_string()));
     }
 
     #[test]
     fn select_all_seleciona_o_documento_inteiro() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        doc.select_all();
-        assert_eq!(doc.selection_range(), Some((0, 9)));
+        doc.move_to_buffer_start(&mut cursor);
+        doc.select_all(&mut cursor);
+        assert_eq!(doc.selection_range(&cursor), Some((0, 9)));
     }
 
     #[test]
     fn editar_descarta_a_selecao_ativa() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        doc.start_selection();
-        doc.move_right();
-        assert!(doc.selection_range().is_some());
+        doc.move_to_buffer_start(&mut cursor);
+        doc.start_selection(&mut cursor);
+        doc.move_right(&mut cursor);
+        assert!(doc.selection_range(&cursor).is_some());
 
-        doc.insert_char('X');
+        doc.insert_char(&mut cursor, 'X');
         assert_eq!(
-            doc.selection_range(),
+            doc.selection_range(&cursor),
             None,
             "editar deveria descartar a seleção, senão o destaque cresceria junto com o texto"
         );
@@ -1567,185 +1709,222 @@ mod tests {
     #[test]
     fn delete_selection_apaga_o_trecho_e_descarta_a_selecao() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        doc.start_selection();
+        doc.move_to_buffer_start(&mut cursor);
+        doc.start_selection(&mut cursor);
         for _ in 0..4 {
-            doc.move_right(); // seleciona "ola "
+            doc.move_right(&mut cursor); // seleciona "ola "
         }
-        doc.delete_selection();
+        doc.delete_selection(&mut cursor);
 
         assert_eq!(doc_text(&doc), "mundo");
-        assert_eq!(doc.selection_range(), None);
-        assert_eq!(doc.cursor_offset(), 0);
+        assert_eq!(doc.selection_range(&cursor), None);
+        assert_eq!(cursor.position, 0);
     }
 
     #[test]
     fn delete_selection_sem_selecao_nao_faz_nada() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.delete_selection();
+        doc.delete_selection(&mut cursor);
         assert_eq!(doc_text(&doc), "ola");
     }
 
     #[test]
     fn goto_line_vai_para_o_inicio_da_linha_1_indexada() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "um\ndois\ntres".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.goto_line(2);
-        assert_eq!(doc.cursor_position(), Position { line: 1, column: 0 });
+        doc.goto_line(&mut cursor, 2);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 1, column: 0 }
+        );
 
-        doc.goto_line(100); // além do fim: fica na última linha
-        assert_eq!(doc.cursor_position(), Position { line: 2, column: 0 });
+        doc.goto_line(&mut cursor, 100); // além do fim: fica na última linha
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 2, column: 0 }
+        );
 
-        doc.goto_line(0); // abaixo do início: fica na primeira
-        assert_eq!(doc.cursor_position(), Position { line: 0, column: 0 });
+        doc.goto_line(&mut cursor, 0); // abaixo do início: fica na primeira
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 0, column: 0 }
+        );
     }
 
     #[test]
     fn move_word_forward_e_backward() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo, tudo bem?".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
+        doc.move_to_buffer_start(&mut cursor);
 
-        doc.move_word_forward();
-        assert_eq!(doc.cursor_offset(), 3); // depois de "ola"
-        doc.move_word_forward();
-        assert_eq!(doc.cursor_offset(), 9); // depois de "mundo", antes da vírgula
+        doc.move_word_forward(&mut cursor);
+        assert_eq!(cursor.position, 3); // depois de "ola"
+        doc.move_word_forward(&mut cursor);
+        assert_eq!(cursor.position, 9); // depois de "mundo", antes da vírgula
 
-        doc.move_word_backward();
-        assert_eq!(doc.cursor_offset(), 4); // início de "mundo"
+        doc.move_word_backward(&mut cursor);
+        assert_eq!(cursor.position, 4); // início de "mundo"
     }
 
     #[test]
     fn move_paragraph_forward_e_backward() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "um\n\ndois\ntres\n\nquatro".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
+        doc.move_to_buffer_start(&mut cursor);
 
-        doc.move_paragraph_forward();
-        assert_eq!(doc.cursor_position(), Position { line: 2, column: 0 }); // início de "dois"
+        doc.move_paragraph_forward(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 2, column: 0 }
+        ); // início de "dois"
 
-        doc.move_paragraph_forward();
-        assert_eq!(doc.cursor_position(), Position { line: 5, column: 0 }); // início de "quatro"
+        doc.move_paragraph_forward(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 5, column: 0 }
+        ); // início de "quatro"
 
-        doc.move_paragraph_backward();
-        assert_eq!(doc.cursor_position(), Position { line: 2, column: 0 }); // volta pra "dois"
+        doc.move_paragraph_backward(&mut cursor);
+        assert_eq!(
+            doc.cursor_position(&cursor),
+            Position { line: 2, column: 0 }
+        ); // volta pra "dois"
     }
 
     #[test]
     fn region_for_movimentos_horizontais() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo, tudo bem?".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.set_cursor(4); // início de "mundo"
+        doc.set_cursor(&mut cursor, 4); // início de "mundo"
 
-        assert_eq!(doc.region_for(RegionObject::CharLeft), (3, 4));
-        assert_eq!(doc.region_for(RegionObject::CharRight), (4, 5));
-        assert_eq!(doc.region_for(RegionObject::LineStart), (0, 4));
-        assert_eq!(doc.region_for(RegionObject::LineEnd), (4, 20));
-        assert_eq!(doc.region_for(RegionObject::WordBackward), (0, 4));
-        assert_eq!(doc.region_for(RegionObject::WordForward), (4, 9));
+        assert_eq!(doc.region_for(&cursor, RegionObject::CharLeft), (3, 4));
+        assert_eq!(doc.region_for(&cursor, RegionObject::CharRight), (4, 5));
+        assert_eq!(doc.region_for(&cursor, RegionObject::LineStart), (0, 4));
+        assert_eq!(doc.region_for(&cursor, RegionObject::LineEnd), (4, 20));
+        assert_eq!(doc.region_for(&cursor, RegionObject::WordBackward), (0, 4));
+        assert_eq!(doc.region_for(&cursor, RegionObject::WordForward), (4, 9));
     }
 
     #[test]
     fn region_for_movimentos_verticais() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "um\ndois\ntres\nquatro".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.goto_line(2); // "dois"
+        doc.goto_line(&mut cursor, 2); // "dois"
 
-        assert_eq!(doc.region_for(RegionObject::LineDown), (3, 13)); // "dois\ntres\n"
-        assert_eq!(doc.region_for(RegionObject::LineUp), (0, 8)); // "um\ndois\n"
-        assert_eq!(doc.region_for(RegionObject::BufferEnd), (3, 19)); // "dois\ntres\nquatro"
-        assert_eq!(doc.region_for(RegionObject::BufferStart), (0, 8)); // "um\ndois\n"
-        assert_eq!(doc.region_for(RegionObject::CurrentLine), (3, 8)); // "dois\n"
+        assert_eq!(doc.region_for(&cursor, RegionObject::LineDown), (3, 13)); // "dois\ntres\n"
+        assert_eq!(doc.region_for(&cursor, RegionObject::LineUp), (0, 8)); // "um\ndois\n"
+        assert_eq!(doc.region_for(&cursor, RegionObject::BufferEnd), (3, 19)); // "dois\ntres\nquatro"
+        assert_eq!(doc.region_for(&cursor, RegionObject::BufferStart), (0, 8)); // "um\ndois\n"
+        assert_eq!(doc.region_for(&cursor, RegionObject::CurrentLine), (3, 8)); // "dois\n"
     }
 
     #[test]
     fn region_for_paragrafos() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "um\n\ndois\ntres\n\nquatro".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
+        doc.move_to_buffer_start(&mut cursor);
 
         // do início de "um" até o início de "dois" (a linha em branco
         // entre eles também entra, inclusive)
-        assert_eq!(doc.region_for(RegionObject::ParagraphForward), (0, 9));
+        assert_eq!(
+            doc.region_for(&cursor, RegionObject::ParagraphForward),
+            (0, 9)
+        );
 
-        doc.goto_line(4); // "tres"
+        doc.goto_line(&mut cursor, 4); // "tres"
         // de "tres" (linha 3) de volta até o início de "dois" (linha 2)
-        assert_eq!(doc.region_for(RegionObject::ParagraphBackward), (4, 14));
+        assert_eq!(
+            doc.region_for(&cursor, RegionObject::ParagraphBackward),
+            (4, 14)
+        );
     }
 
     #[test]
     fn region_for_whole_buffer() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        assert_eq!(doc.region_for(RegionObject::WholeBuffer), (0, 9));
+        assert_eq!(doc.region_for(&cursor, RegionObject::WholeBuffer), (0, 9));
     }
 
     #[test]
     fn text_in_nao_apaga_nem_move_o_cursor() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
+        doc.move_to_buffer_start(&mut cursor);
         assert_eq!(doc.text_in(0, 3), "ola");
         assert_eq!(doc_text(&doc), "ola mundo");
-        assert_eq!(doc.cursor_offset(), 0);
+        assert_eq!(cursor.position, 0);
     }
 
     #[test]
     fn delete_region_apaga_e_devolve_o_texto_com_cursor_no_inicio() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        let removed = doc.delete_region(4, 9);
+        doc.move_to_buffer_start(&mut cursor);
+        let removed = doc.delete_region(&mut cursor, 4, 9);
         assert_eq!(removed, "mundo");
         assert_eq!(doc_text(&doc), "ola ");
-        assert_eq!(doc.cursor_offset(), 4);
+        assert_eq!(cursor.position, 4);
     }
 
     #[test]
     fn delete_region_do_arquivo_inteiro() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        let (from, to) = doc.region_for(RegionObject::WholeBuffer);
-        let removed = doc.delete_region(from, to);
+        let (from, to) = doc.region_for(&cursor, RegionObject::WholeBuffer);
+        let removed = doc.delete_region(&mut cursor, from, to);
         assert_eq!(removed, "ola mundo");
         assert_eq!(doc_text(&doc), "");
-        assert_eq!(doc.cursor_offset(), 0);
+        assert_eq!(cursor.position, 0);
     }
 
     #[test]
     fn replace_region_substitui_so_a_regiao_e_devolve_o_text_change() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        let change = doc.replace_region(4, 9, "terra");
+        doc.move_to_buffer_start(&mut cursor);
+        let change = doc.replace_region(&mut cursor, 4, 9, "terra");
         assert_eq!(change.from, 4);
         assert_eq!(change.to, 9);
         assert_eq!(change.removed, "mundo");
@@ -1756,12 +1935,15 @@ mod tests {
     #[test]
     fn replace_region_entra_no_desfazer_por_tecla() {
         let mut doc = Document::empty();
+        let mut cursor = Cursor::at_start();
         for ch in "ola mundo".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
-        doc.move_to_buffer_start();
-        doc.replace_region(4, 9, "terra");
-        let change = doc.undo().expect("deveria ter algo pra desfazer");
+        doc.move_to_buffer_start(&mut cursor);
+        doc.replace_region(&mut cursor, 4, 9, "terra");
+        let change = doc
+            .undo(&mut cursor)
+            .expect("deveria ter algo pra desfazer");
         assert_eq!(change.removed, "terra");
         assert_eq!(change.inserted, "mundo");
         assert_eq!(doc_text(&doc), "ola mundo");
@@ -1773,11 +1955,12 @@ mod tests {
         let path = dir.path().join("novo.txt");
 
         let mut doc = Document::open(&path).expect("abrir arquivo inexistente não deve falhar");
+        let mut cursor = Cursor::at_start();
         assert_eq!(doc_text(&doc), "");
         assert!(!doc.is_modified());
 
         for ch in "oi".chars() {
-            doc.insert_char(ch);
+            doc.insert_char(&mut cursor, ch);
         }
         assert!(doc.save().expect("salvar deve funcionar"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "oi");
@@ -1794,7 +1977,8 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let mut doc = Document::open(&path).expect("abrir deve funcionar");
-        doc.insert_char('X');
+        let mut cursor = Cursor::at_start();
+        doc.insert_char(&mut cursor, 'X');
         assert!(doc.save().expect("salvar deve funcionar"));
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "Xconteúdo original\n");
@@ -1815,7 +1999,8 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         let mut doc = Document::open(&link).expect("abrir pelo link deve funcionar");
-        doc.insert_char('X');
+        let mut cursor = Cursor::at_start();
+        doc.insert_char(&mut cursor, 'X');
         assert!(doc.save().expect("salvar deve funcionar"));
 
         let link_metadata = fs::symlink_metadata(&link).unwrap();
@@ -1848,7 +2033,8 @@ mod tests {
 
         let path = dir.path().join("umask_novo.txt");
         let mut doc = Document::open(&path).expect("abrir arquivo inexistente não deve falhar");
-        doc.insert_char('X');
+        let mut cursor = Cursor::at_start();
+        doc.insert_char(&mut cursor, 'X');
         assert!(doc.save().expect("salvar deve funcionar"));
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1865,8 +2051,9 @@ mod tests {
         fs::write(&path, "linha um\r\nlinha dois\r\n").unwrap();
 
         let mut doc = Document::open(&path).expect("abrir deve funcionar");
-        doc.insert_newline();
-        doc.insert_char('X');
+        let mut cursor = Cursor::at_start();
+        doc.insert_newline(&mut cursor);
+        doc.insert_char(&mut cursor, 'X');
         assert!(doc.save().expect("salvar deve funcionar"));
 
         assert_eq!(
@@ -1882,7 +2069,8 @@ mod tests {
         fs::write(&path, "sem quebra no final").unwrap();
 
         let mut doc = Document::open(&path).expect("abrir deve funcionar");
-        doc.insert_char('X');
+        let mut cursor = Cursor::at_start();
+        doc.insert_char(&mut cursor, 'X');
         assert!(doc.save().expect("salvar deve funcionar"));
 
         let saved = fs::read_to_string(&path).unwrap();
@@ -1901,5 +2089,84 @@ mod tests {
             Ok(_) => panic!("esperava recusa por UTF-8 inválido, mas o arquivo abriu"),
             Err(other) => panic!("esperava OpenError::NotUtf8, obteve outro erro: {other}"),
         }
+    }
+
+    // --- Cursor::after_change (new in docs/decisions/0015-janelas.md §1) ---
+
+    fn text_change(from: usize, to: usize, removed: &str, inserted: &str) -> TextChange {
+        TextChange {
+            from,
+            to,
+            removed: removed.to_string(),
+            inserted: inserted.to_string(),
+        }
+    }
+
+    #[test]
+    fn after_change_position_before_the_edit_is_unaffected() {
+        let cursor = Cursor {
+            position: 2,
+            selection_anchor: None,
+        };
+        let change = text_change(5, 5, "", "xyz");
+        assert_eq!(cursor.after_change(&change).position, 2);
+    }
+
+    #[test]
+    fn after_change_position_after_an_insertion_shifts_forward() {
+        let cursor = Cursor {
+            position: 10,
+            selection_anchor: None,
+        };
+        let change = text_change(5, 5, "", "abc"); // inserted 3 chars at 5
+        assert_eq!(cursor.after_change(&change).position, 13);
+    }
+
+    #[test]
+    fn after_change_position_after_a_deletion_shifts_backward() {
+        let cursor = Cursor {
+            position: 10,
+            selection_anchor: None,
+        };
+        let change = text_change(5, 8, "abc", ""); // removed 3 chars at 5..8
+        assert_eq!(cursor.after_change(&change).position, 7);
+    }
+
+    #[test]
+    fn after_change_position_exactly_at_the_start_of_an_insertion_does_not_move_for_other_windows()
+    {
+        // Another window's cursor sitting right where someone else just
+        // inserted text does not get carried past it — only the editing
+        // window's own cursor moves forward through what it typed (that
+        // happens through the direct &mut Cursor path in insert_char, not
+        // through this function).
+        let cursor = Cursor {
+            position: 5,
+            selection_anchor: None,
+        };
+        let change = text_change(5, 5, "", "abc");
+        assert_eq!(cursor.after_change(&change).position, 5);
+    }
+
+    #[test]
+    fn after_change_position_inside_a_deleted_range_collapses_to_its_start() {
+        let cursor = Cursor {
+            position: 6,
+            selection_anchor: None,
+        };
+        let change = text_change(5, 8, "abc", "");
+        assert_eq!(cursor.after_change(&change).position, 5);
+    }
+
+    #[test]
+    fn after_change_selection_anchor_maps_the_same_way_as_position() {
+        let cursor = Cursor {
+            position: 10,
+            selection_anchor: Some(2),
+        };
+        let change = text_change(5, 5, "", "abc");
+        let mapped = cursor.after_change(&change);
+        assert_eq!(mapped.position, 13);
+        assert_eq!(mapped.selection_anchor, Some(2));
     }
 }
