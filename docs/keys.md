@@ -344,12 +344,13 @@ janelas, a mesma ideia aplicada à tela:
 O nas ainda não tem janelas: `Alt+direção` fica só documentado — ver
 §7. Ver também §10 (decisão em aberto sobre `Ctrl+b`).
 
-### 5.9 Paleta de comandos (Visual)
+### 5.9 Paleta de comandos e linha de comando (Visual)
 
 | Atalho | Ação |
 |---|---|
 | `Shift+Espaço` | abre a paleta de comandos — só no Visual; depende do protocolo de teclado do Kitty (`supports_keyboard_enhancement`) pra distinguir de um `Espaço` comum |
 | `Espaço p` | abre a mesma paleta, em qualquer terminal — a entrada que funciona sem o protocolo do Kitty |
+| `/` | abre a linha de comando direta — uma linha na echo area, sem tela cheia (ver abaixo) |
 
 A lista é **todo** nome de `[commands]` do keymap (já com o keymap do
 usuário aplicado) — não só os que têm um atalho. Um comando sem
@@ -430,6 +431,55 @@ Steel começaria); por enquanto, digitá-lo nesse ponto só mostra
 busca. No meio de um nome já digitado, ou dentro de um argumento, é
 um caractere comum — buscar `"fn foo("` ou nomear um checkpoint
 `"antes (v2)"` funcionam normalmente.
+
+**`/` é a linha de comando direta**
+(docs/decisions/0014-linha-de-comando-direta.md) — como o `:` do Vim
+ou o `M-x` do Emacs: uma linha na echo area, sem tela cheia (o texto
+do buffer continua visível por cima), pra quem já sabe o nome do
+comando e não quer abrir a paleta só pra digitar. Reaproveita o
+**mesmo motor de argumentos e o mesmo histórico persistido** da
+paleta (§5.9 acima) — uma linha executada por um caminho aparece no
+`Up`/`Down` do outro, e o apelido do usuário (`[aliases]`) funciona
+igual nos dois. Tudo que a paleta já faz no modo de argumentos (Tab
+completa por tipo, Enter valida e despacha, um erro aparece ali
+mesmo sem fechar) vale igual aqui.
+
+No ABNT2, a posição qwerty de `/` traduz pra `;` (regra 6, acima) —
+então `;` **também** abre a linha de comando direta, além do `/`
+físico dedicado do ABNT2 (uma tecla própria fora do grid de três
+linhas do diagrama, perto do Shift direito, que por isso chega sem
+tradução, já como `/`). As duas teclas físicas do ABNT2 convergem pro
+mesmo `Key::char('/')` canônico — não é ambíguo, são duas teclas
+diferentes levando ao mesmo lugar.
+
+O primeiro caractere digitado, com a linha ainda vazia, decide entre
+quatro sinais:
+
+| Sinal | Entra em | O que falta pra existir |
+|---|---|---|
+| (nome de comando) | busca/despacho por nome — igual à paleta, sem lista: `Tab` completa por prefixo contra o catálogo (nome e apelido); um candidato só completa direto, mais de um mostra a lista curta acima da linha (estilo Helix) | — |
+| `(` | avaliar uma expressão | o Steel embutido (docs/decisions/0007-configuracao-em-camadas.md §6) |
+| `!` | um comando externo, com proveniência | o executor de comandos com proveniência (docs/decisions/0006-ia-trabalha-pelo-nas.md §5) |
+| `?` | "a tia" | ainda não existe (citada em §6/§7) |
+
+Os três últimos só mostram o aviso fixo da etapa, uma vez, ao entrar
+no submodo — nenhuma tecla seguinte repete o aviso. Em qualquer outra
+posição (nome já começado, ou já dentro de um dos quatro submodos),
+os três símbolos são caracteres comuns — mesma regra do `"("` da
+paleta, generalizada pros três.
+
+Um nome exato (já resolvido por apelido) seguido de `Enter`, sem
+espaço nenhum digitado: se o comando pede argumento, entra em modo de
+argumentos com o campo vazio — a assinatura aparece esperando o
+argumento, **nunca** abre o prompt antigo (`Ctrl+t`/`g l`/etc. de
+antes da paleta existir). Se não pede argumento, despacha direto —
+mesmo resultado de selecionar esse nome na paleta sem argumento e
+apertar `Enter`. Um nome que não bate com nada mostra "comando
+desconhecido: ..." na própria linha, sem fechar.
+
+`Esc` sempre fecha a linha de comando inteira, em qualquer um dos
+quatro submodos — mais simples que a paleta (que volta um nível pra
+dentro da busca).
 
 ### 5.10 Estado `Review` — o modo de revisão
 
