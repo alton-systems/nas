@@ -155,6 +155,7 @@ b = "switch-buffer"
 k = "close-buffer"
 r = "reload-buffer"
 t = { prefix = "tempo" }
+w = { prefix = "janela" }
 
 [system_prefixes.tempo]
 n = "checkpoint-new"
@@ -169,6 +170,21 @@ m = "message-history"
 v = "review-open"
 V = "review-open-picker"
 z = { action = "history-delete", destructive = true }
+
+# Gerência de janelas (docs/decisions/0015-janelas.md §3) — mesma
+# ideia do prefixo "tempo" acima, aplicada a uma letra nova (`w`).
+# "k" e ";" reaproveitam os radicais direcionais de sempre (abaixo/
+# direita), os mesmos que `Alt+k`/`Alt+;` já usam pra *navegar* até a
+# janela nessa direção (docs/keys.md §5.8) — dividir na direção em
+# que depois se navega é a mesma ideia, só que com Ctrl em vez de Alt.
+[system_prefixes.janela]
+";" = "split-right"
+k = "split-below"
+f = "close-window"
+s = "only-window"
+i = "equalize-windows"
+a = "grow-window"
+d = "shrink-window"
 
 [commands]
 move-left = "caractere anterior"
@@ -247,6 +263,18 @@ file-forward = "até o próximo arquivo"
 file-backward = "até o arquivo anterior"
 goto-hunk = "ir até o trecho atual"
 toggle-wrap = "ligar/desligar a quebra de linha visual"
+janela = "janela (dividir, fechar, redimensionar)"
+split-right = "dividir ao lado"
+split-below = "dividir embaixo"
+close-window = "fechar esta janela"
+only-window = "manter só esta janela"
+equalize-windows = "igualar os tamanhos das janelas"
+grow-window = "aumentar esta janela"
+shrink-window = "diminuir esta janela"
+focus-window-left = "ir para a janela à esquerda"
+focus-window-right = "ir para a janela à direita"
+focus-window-down = "ir para a janela abaixo"
+focus-window-up = "ir para a janela acima"
 
 # Apelidos pra linha de comando (docs/decisions/0013-linha-de-
 # comando.md) — apelido → nome de comando real, do [commands] acima.
