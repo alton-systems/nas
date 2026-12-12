@@ -2126,6 +2126,60 @@ mod tests {
         insta::assert_snapshot!(rendered);
     }
 
+    /// Visual confirmation for docs/decisions/0015-windows.md §5 (PR
+    /// 2, item 4) — `App::tests::
+    /// closing_a_buffer_shown_in_two_windows_falls_every_window_back_to_another_buffer`
+    /// already covers the logic; this renders the result, so both
+    /// windows ending up on the fallback buffer is visible, not just
+    /// asserted on `window.buffer`.
+    #[test]
+    fn closing_a_buffer_shown_in_two_windows_falls_both_back_to_the_other_buffer() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        // Built directly on the `Document` (not typed through
+        // `handle_key`): plain letters self-insert only in `Insert`
+        // state, and `App::with_layout` starts in `Visual`, the same
+        // reason `screen_with_two_windows_side_by_side` above does
+        // this too.
+        let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
+        for ch in "buffer um".chars() {
+            document.insert_char(&mut scratch_cursor, ch);
+        }
+        let mut app = App::with_layout(document, Layout::Qwerty);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE)); // split-right: a second window, same buffer
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)); // split-below: a third window, still the same buffer
+
+        // A second buffer, opened into the third window, then that
+        // window closed again — the buffer stays open (closing a
+        // window never closes the buffer it showed), just not shown
+        // anywhere, which is exactly the fallback both remaining
+        // windows should land on below.
+        let dir = tempfile::tempdir().expect("diretório temporário");
+        let other_path = dir.path().join("outro.txt");
+        std::fs::write(&other_path, "buffer dois").unwrap();
+        app.attach_project(
+            nas_history::ProjectId::discover(dir.path()).expect("descobrir projeto"),
+            tempfile::tempdir().unwrap().keep(),
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        for ch in other_path.to_str().unwrap().chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)); // close-window: back to the two windows on "buffer um"
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)); // close-buffer: unsaved, asks to confirm first
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)); // close-buffer again: closes without saving
+
+        let rendered = render_to_string(&mut app, 30, 6);
+        insta::assert_snapshot!(rendered);
+    }
+
     #[test]
     fn active_windows_status_line_is_reversed_the_other_is_dimmed() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
