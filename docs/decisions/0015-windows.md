@@ -2,13 +2,7 @@
 
 ## Status
 
-Proposed — awaiting approval. This PR's code already implements the
-model, layout tree, navigation and screen described below (`docs/
-keys.md` §5.7/§5.8/§6/§7 updated to match), but nothing here is final
-until this ADR is accepted — this is the first time `Document` loses
-its own cursor, a decision big enough to register properly (CLAUDE.md:
-stop before an unrecorded big decision), even though the code to
-implement it shipped alongside it rather than strictly before it.
+Accepted (approved by Gabriel).
 
 ## Context
 

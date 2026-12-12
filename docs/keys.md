@@ -329,7 +329,7 @@ terminal: `Ctrl+i` (Tab), `Ctrl+m` e `Ctrl+j` (Enter), `Ctrl+[` (Esc),
 `Ctrl+h` (Backspace em alguns terminais).
 
 **Prefixo `Ctrl+w` ("w"indow/janela):** dividir, fechar e
-redimensionar janelas (docs/decisions/0015-janelas.md). Mesmo
+redimensionar janelas (docs/decisions/0015-windows.md). Mesmo
 mecanismo do `Ctrl+t` acima, em `[system_prefixes.janela]`:
 
 | Atalho | Ação | Por quê esta letra |
@@ -363,7 +363,7 @@ aplicada à tela:
 `Alt+direção` funciona em todo estado que cai no fallback universal
 (Visual, Insert, Review — não Sequential, igual `Alt+Espaço`), e
 dentro da classe sistema `Ctrl+w` cria/fecha/redimensiona as janelas
-que `Alt+direção` navega (docs/decisions/0015-janelas.md). Ver também
+que `Alt+direção` navega (docs/decisions/0015-windows.md). Ver também
 §10 (decisão em aberto sobre `Ctrl+b`).
 
 ### 5.9 Paleta de comandos e linha de comando (Visual)

@@ -101,7 +101,7 @@ a ADR 0006 adiou o Lisp embutido, não cancelou.
   não têm documentação estável.
 - Preferir código legível e simples a código esperto. Sem abstrações
   antecipando marcos futuros.
-- **A partir de `docs/decisions/0015-janelas.md`:** all new code
+- **A partir de `docs/decisions/0015-windows.md`:** all new code
   comments, test names, commit messages, PR descriptions, ADRs and
   docs are written in English. User-facing strings go through the
   translation catalogs (i18n, upcoming). Nothing already in the

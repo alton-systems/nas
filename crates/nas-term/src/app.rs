@@ -63,7 +63,7 @@ const STATUS_MESSAGE_LIFETIME: Duration = Duration::from_secs(4);
 const MESSAGE_HISTORY_LIMIT: usize = 1000;
 
 /// Um buffer aberto: o documento, mais o que é dele independente de
-/// qualquer janela (docs/decisions/0015-janelas.md §1) — cursor,
+/// qualquer janela (docs/decisions/0015-windows.md §1) — cursor,
 /// seleção e rolagem agora vivem em [`crate::window::Window`], uma
 /// por janela que mostra este buffer, não aqui.
 pub struct Buffer {
@@ -80,7 +80,7 @@ pub struct Buffer {
     /// Where a window's cursor/scroll should pick up from the next
     /// time any window switches to show this buffer — this is what
     /// used to be `Document`'s own `cursor`/`Buffer`'s own `scroll`
-    /// fields before windows existed (docs/decisions/0015-janelas.md
+    /// fields before windows existed (docs/decisions/0015-windows.md
     /// §1): switching a window to a different buffer no longer
     /// carries that window's current cursor along (it belongs to the
     /// buffer it was looking at), so "leave a buffer, come back, the
@@ -374,11 +374,11 @@ pub struct Prompt {
 pub struct App {
     pub buffers: Vec<Buffer>,
     /// Every open window, keyed by a monotonic id — docs/decisions/
-    /// 0015-janelas.md §1. More than one window may point at the
+    /// 0015-windows.md §1. More than one window may point at the
     /// same `buffers` entry, each with its own cursor/scroll.
     pub windows: crate::window::Windows,
     /// The on-screen arrangement of `windows` — a binary tree of
-    /// splits (docs/decisions/0015-janelas.md §2).
+    /// splits (docs/decisions/0015-windows.md §2).
     pub layout: crate::window::WindowTree,
     /// Which window receives keys and movement right now.
     pub active_window: crate::window::WindowId,
@@ -850,7 +850,7 @@ impl App {
     /// Which buffer `window_id` shows — the window-parametrized form
     /// of `active_buffer_index`, used by every `_for_window` accessor
     /// below so `ui::draw` can render any window, not just the active
-    /// one (docs/decisions/0015-janelas.md §4).
+    /// one (docs/decisions/0015-windows.md §4).
     fn buffer_index_for(&self, window_id: crate::window::WindowId) -> usize {
         self.windows
             .get(window_id)
@@ -905,7 +905,7 @@ impl App {
     /// `Ctrl+w ;` — splits the active window, putting a new window
     /// showing the same buffer (at the same cursor/scroll — splitting
     /// duplicates the current view, like Emacs/Vim/Helix) to its
-    /// right, and gives it focus (docs/decisions/0015-janelas.md §3).
+    /// right, and gives it focus (docs/decisions/0015-windows.md §3).
     fn split_right(&mut self) {
         self.split(crate::window::Axis::Horizontal);
     }
@@ -940,7 +940,7 @@ impl App {
     }
 
     /// `Ctrl+w f` — closes the active window; the buffer it showed
-    /// stays open (docs/decisions/0015-janelas.md §3, like Emacs).
+    /// stays open (docs/decisions/0015-windows.md §3, like Emacs).
     /// Refuses (with a status message) to close the last window.
     fn close_window(&mut self) {
         if self.windows.len() <= 1 {
@@ -1052,7 +1052,7 @@ impl App {
     /// `ensure_cursor_visible_for_window` to scroll a window other
     /// than the active one into view (every visible window, not just
     /// the active one, must stay scrolled to its own cursor —
-    /// docs/decisions/0015-janelas.md §4).
+    /// docs/decisions/0015-windows.md §4).
     fn document_and_window_mut_for(
         &mut self,
         window_id: crate::window::WindowId,
@@ -1069,7 +1069,7 @@ impl App {
 
     /// `window_id`'s own highlighter (really: its buffer's — the
     /// highlighter lives on `Buffer`, shared by every window on it,
-    /// per docs/decisions/0015-janelas.md §1) — used by `ui::draw` to
+    /// per docs/decisions/0015-windows.md §1) — used by `ui::draw` to
     /// render every window, not just the active one.
     pub fn highlighter_for_window(
         &self,
@@ -1086,7 +1086,7 @@ impl App {
     /// *buffer* a window shows is per-window, so the old "modal state
     /// says Review" check would have wrongly diff-rendered every
     /// window once more than one could exist at once — see
-    /// docs/decisions/0015-janelas.md §4.
+    /// docs/decisions/0015-windows.md §4.
     pub fn buffer_read_only_for_window(&self, window_id: crate::window::WindowId) -> bool {
         self.buffers[self.buffer_index_for(window_id)].read_only
     }
@@ -1112,7 +1112,7 @@ impl App {
     /// Maps every window on `buffer`'s cursor through `change`,
     /// except `skip` (if given) — the window, if any, whose cursor
     /// was already updated directly by whichever code produced
-    /// `change` (docs/decisions/0015-janelas.md §1: skip the window
+    /// `change` (docs/decisions/0015-windows.md §1: skip the window
     /// that performed the edit — e.g. `apply_action`'s
     /// `document_and_cursor_mut()` path already moved it forward
     /// through what it just typed; applying `after_change` to it too
@@ -1194,7 +1194,7 @@ impl App {
     /// `effective_wrap`, for the buffer shown by `window_id` — used by
     /// `ui::draw` so wrapping respects each window's own buffer
     /// (`wrap_override` lives on `Buffer`, not `Window`), not just the
-    /// active window's (docs/decisions/0015-janelas.md §1/§4).
+    /// active window's (docs/decisions/0015-windows.md §1/§4).
     pub fn effective_wrap_for_window(&self, window_id: crate::window::WindowId) -> bool {
         let buffer = &self.buffers[self.buffer_index_for(window_id)];
         if buffer.read_only {
@@ -1227,7 +1227,7 @@ impl App {
     /// placement (`ui::draw`), never computed twice with a different
     /// result for the same frame. Every visible window wraps/scrolls
     /// at its own `Rect`'s width/height, not just the active window's
-    /// (docs/decisions/0015-janelas.md §4/§6: this is still a pure
+    /// (docs/decisions/0015-windows.md §4/§6: this is still a pure
     /// function of `(text, width)`, so showing N windows on one
     /// buffer costs N cheap calls here, not N re-parses).
     pub fn visible_visual_rows_for_window(
@@ -3001,7 +3001,7 @@ impl App {
         self.status_message = None;
 
         // Closing a buffer shown in more than one window (docs/
-        // decisions/0015-janelas.md §1): every window pointing at
+        // decisions/0015-windows.md §1): every window pointing at
         // `removed` falls back to the last remaining buffer (the
         // most recently opened one — `open_file` always pushes new
         // buffers at the end), same as the single-window case always
@@ -3037,7 +3037,7 @@ impl App {
     /// Adjusts an arbitrary window's scroll so its own cursor stays
     /// visible in a `width` x `height` area — every visible window
     /// must stay scrolled to its own cursor every frame, not just the
-    /// active one (docs/decisions/0015-janelas.md §4); only updates
+    /// active one (docs/decisions/0015-windows.md §4); only updates
     /// `last_viewport` for the active window, since that field exists
     /// purely so keyboard-driven movement (Page Up/Down, visual-line
     /// Up/Down) on the active window knows its own last-drawn size
@@ -4085,7 +4085,7 @@ impl App {
         // buffer — no real window's cursor was touched directly
         // (unlike an interactive edit), so every window on it,
         // including the active one if it happens to show this file,
-        // needs the generic mapping (docs/decisions/0015-janelas.md
+        // needs the generic mapping (docs/decisions/0015-windows.md
         // §1).
         self.propagate_change(buffer_index, &change, None);
         if !already_open && let Err(err) = self.buffers[buffer_index].document.save() {
@@ -9163,7 +9163,7 @@ mod tests {
         );
     }
 
-    // docs/decisions/0015-janelas.md — windows and splits.
+    // docs/decisions/0015-windows.md — windows and splits.
 
     #[test]
     fn split_right_and_split_below_create_a_new_window_on_the_same_buffer() {

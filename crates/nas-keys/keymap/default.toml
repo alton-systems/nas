@@ -171,12 +171,12 @@ v = "review-open"
 V = "review-open-picker"
 z = { action = "history-delete", destructive = true }
 
-# Gerência de janelas (docs/decisions/0015-janelas.md §3) — mesma
-# ideia do prefixo "tempo" acima, aplicada a uma letra nova (`w`).
-# "k" e ";" reaproveitam os radicais direcionais de sempre (abaixo/
-# direita), os mesmos que `Alt+k`/`Alt+;` já usam pra *navegar* até a
-# janela nessa direção (docs/keys.md §5.8) — dividir na direção em
-# que depois se navega é a mesma ideia, só que com Ctrl em vez de Alt.
+# Window management (docs/decisions/0015-windows.md §3) — the same
+# idea as the "tempo" prefix above, applied to a new letter (`w`).
+# "k" and ";" reuse the usual directional radicals (down/right), the
+# same ones `Alt+k`/`Alt+;` already use to *navigate* to the window in
+# that direction (docs/keys.md §5.8) — splitting in the direction you
+# then navigate is the same idea, just with Ctrl instead of Alt.
 [system_prefixes.janela]
 ";" = "split-right"
 k = "split-below"

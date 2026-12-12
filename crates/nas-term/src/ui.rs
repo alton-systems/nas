@@ -63,7 +63,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // The old single root split was [text_area, status_area,
     // echo_area]; it generalizes to [windows_area, echo_area] — the
     // echo area stays global, one, at the very bottom (docs/
-    // decisions/0015-janelas.md §4); everything above it is now a
+    // decisions/0015-windows.md §4); everything above it is now a
     // tree of windows, each drawing its own status line at the
     // bottom of its own area (what used to be the single global
     // status_area).
@@ -140,13 +140,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         place_prompt_cursor(frame, echo_area, app);
     } else if let Some((content_area, visual_rows)) = active_content {
         // O terminal só tem um cursor de verdade — fica sempre na
-        // janela ativa (docs/decisions/0015-janelas.md §4).
+        // janela ativa (docs/decisions/0015-windows.md §4).
         place_cursor(frame, content_area, app, &visual_rows);
     }
 }
 
 /// A linha vertical fina entre duas janelas lado a lado
-/// (`Axis::Horizontal`, docs/decisions/0015-janelas.md §4) — nenhuma
+/// (`Axis::Horizontal`, docs/decisions/0015-windows.md §4) — nenhuma
 /// caixa de 4 lados por janela (custaria 2 colunas/2 linhas por
 /// janela); janelas empilhadas não precisam de separador próprio, a
 /// linha de status de cada uma já separa.
@@ -476,7 +476,7 @@ fn draw_content(
     let selection = document.selection_range(app.cursor_for_window(window_id));
     // Not the global `app.modal.state() == Review` — modal state is
     // shared by every window, but which buffer this *window* shows
-    // isn't (docs/decisions/0015-janelas.md §4): check this window's
+    // isn't (docs/decisions/0015-windows.md §4): check this window's
     // own buffer instead, or every window would diff-render while any
     // one of them has the review open.
     let is_review = app.buffer_read_only_for_window(window_id);
@@ -698,7 +698,7 @@ fn review_line(text: String) -> Line<'static> {
 /// modificado, posição do cursor. Nunca substituída por mensagem,
 /// prompt ou dica — essas são passageiras, e vivem na echo area,
 /// abaixo (docs/keys.md regra 8).
-/// Uma linha de status por janela (docs/decisions/0015-janelas.md
+/// Uma linha de status por janela (docs/decisions/0015-windows.md
 /// §4): a ativa no estilo de sempre (vídeo reverso); as outras
 /// apagadas (`Modifier::DIM`) — essa diferença de estilo é o que
 /// distingue qual janela está ativa, não uma borda. O rótulo de modo
@@ -2086,11 +2086,11 @@ mod tests {
         insta::assert_snapshot!(rendered);
     }
 
-    // docs/decisions/0015-janelas.md §4 — rendering every window, not
+    // docs/decisions/0015-windows.md §4 — rendering every window, not
     // just the active one.
 
     #[test]
-    fn tela_com_duas_janelas_lado_a_lado() {
+    fn screen_with_two_windows_side_by_side() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
@@ -2112,7 +2112,7 @@ mod tests {
     }
 
     #[test]
-    fn tela_com_tres_janelas_em_l() {
+    fn screen_with_three_windows_in_an_l_shape() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
