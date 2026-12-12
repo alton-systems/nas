@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use nas_keys::{CatalogEntry, Key, ModalState, PendingHint};
+use nas_keys::{CatalogEntry, Key, PendingHint};
 
 use crate::app::{App, Overlay, PromptKind, ReviewPicker, buffer_name, format_author};
 use crate::command_line::{CommandLine, CommandLineMode};
@@ -85,8 +85,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
         // A linha de status desta janela fica embaixo do seu próprio
         // conteúdo — não há mais uma status_area global.
-        let panes = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
-            .split(window_area);
+        let panes =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(window_area);
         let text_area = panes[0];
         let status_area = panes[1];
 
@@ -705,7 +705,13 @@ fn review_line(text: String) -> Line<'static> {
 /// (`[V]`/`[I]`/...) só aparece na ativa: o modo (Insert/Visual/...)
 /// é global, uma propriedade de "com qual janela você está
 /// interagindo agora", não de toda janela ao mesmo tempo.
-fn draw_status(frame: &mut Frame, area: Rect, app: &App, window_id: crate::window::WindowId, is_active: bool) {
+fn draw_status(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    window_id: crate::window::WindowId,
+    is_active: bool,
+) {
     let style = if is_active {
         Style::default().add_modifier(Modifier::REVERSED)
     } else {
