@@ -328,21 +328,43 @@ Não use combinações de Ctrl que cheguem iguais a outras teclas no
 terminal: `Ctrl+i` (Tab), `Ctrl+m` e `Ctrl+j` (Enter), `Ctrl+[` (Esc),
 `Ctrl+h` (Backspace em alguns terminais).
 
+**Prefixo `Ctrl+w` ("w"indow/janela):** dividir, fechar e
+redimensionar janelas (docs/decisions/0015-janelas.md). Mesmo
+mecanismo do `Ctrl+t` acima, em `[system_prefixes.janela]`:
+
+| Atalho | Ação | Por quê esta letra |
+|---|---|---|
+| `Ctrl+w ;` | dividir ao lado (nova janela à direita, ganha o foco) | reusa o radical direcional `;` = direita, o mesmo que `Alt+;` já usa pra "ir pra janela à direita" (§5.8) — dividir na direção em que depois se navega é a mesma ideia |
+| `Ctrl+w k` | dividir embaixo (nova janela abaixo, ganha o foco) | mesma ideia com `k` = abaixo, espelhando `Alt+k` |
+| `Ctrl+w f` | **f**echar esta janela (o buffer continua aberto) | livre; distinto de `Ctrl+k`, que fecha o *buffer* — fechar janela e fechar buffer são ações diferentes |
+| `Ctrl+w s` | manter **s**ó esta janela | livre, mnemônico ("só") |
+| `Ctrl+w i` | **i**gualar os tamanhos de todas as janelas | livre, mnemônico ("igualar") |
+| `Ctrl+w a` | **a**umentar a janela ativa | livre, mnemônico |
+| `Ctrl+w d` | **d**iminuir a janela ativa | livre, mnemônico; não colide com o verbo global "apagar" (`d` em `[visual]`) — cada prefixo de sistema é sua própria tabela fechada, o mesmo já vale pra `a` em `[system_prefixes.tempo]` ("autoria") contra `a` em `[objects.whole]` |
+
+A nova janela sempre fica com o mesmo cursor/rolagem da janela que a
+originou — editar depois em qualquer uma das duas não desloca o
+cursor da outra errado: a outra janela mapeia sua posição através da
+edição (`Cursor::after_change`), não refaz a edição do zero.
+
 ### 5.8 Classe alternar (Alt, em todos os estados)
 
 Alt é a classe de **alternar entre duas coisas** — não só janelas.
 `Alt+Espaço` (§5.4) é o exemplo central: alterna entre escrever texto
-e dar comandos. `Alt+direção` fica reservado pra alternar entre
-janelas, a mesma ideia aplicada à tela:
+e dar comandos. `Alt+direção` alterna entre janelas, a mesma ideia
+aplicada à tela:
 
 | Atalho | Ação |
 |---|---|
 | `Alt+Espaço` | alterna entre Insert e Visual (texto ↔ comando) |
 | `Alt+w` | alterna a quebra de linha visual (ligada ↔ desligada), só no buffer atual — docs/decisions/0011-quebra-de-linha.md §1 |
-| `Alt+j` / `Alt+;` / `Alt+k` / `Alt+l` | ir para a janela à esquerda / direita / abaixo / acima (reservado) |
+| `Alt+j` / `Alt+;` / `Alt+k` / `Alt+l` | ir para a janela à esquerda / direita / abaixo / acima |
 
-O nas ainda não tem janelas: `Alt+direção` fica só documentado — ver
-§7. Ver também §10 (decisão em aberto sobre `Ctrl+b`).
+`Alt+direção` funciona em todo estado que cai no fallback universal
+(Visual, Insert, Review — não Sequential, igual `Alt+Espaço`), e
+dentro da classe sistema `Ctrl+w` cria/fecha/redimensiona as janelas
+que `Alt+direção` navega (docs/decisions/0015-janelas.md). Ver também
+§10 (decisão em aberto sobre `Ctrl+b`).
 
 ### 5.9 Paleta de comandos e linha de comando (Visual)
 
@@ -569,7 +591,6 @@ declaradas como dados.
 | `Espaço r` | substituir (query-replace) |
 | `Espaço h` | ajuda |
 | `Espaço t` | falar com a IA (a "tia") |
-| `Alt+j`/`;`/`k`/`l` | gerência de janelas |
 
 ## 7. O que não está implementado, e por quê
 
@@ -582,9 +603,6 @@ declaradas como dados.
   por busca — o que falta é uma ajuda mais rica (docstring completa,
   exemplos), além do nome e da descrição curta que a paleta já
   mostra.
-- **Gerência de janelas (classe alternar, `Alt+direção`):** `nas-term`
-  não tem múltiplos painéis — só um buffer visível por vez (trocar de
-  buffer não divide a tela).
 - **`Espaço t` (falar com a IA):** não há IA integrada neste marco
   (ver README, Marco 4) — não tem pra onde apontar ainda, igual
   `Espaço h`.
