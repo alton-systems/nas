@@ -193,6 +193,33 @@ pub enum SystemAction {
     /// `Ctrl+t V` (Shift) — abre a revisão com a lista de checkpoints
     /// pra escolher qual usar como "antes" — mesma ADR, §1/§4.
     ReviewOpenPicker,
+    /// `Ctrl+w ;` — splits the active window, showing the same buffer
+    /// in a new window to the right (docs/decisions/0015-janelas.md
+    /// §3): reuses the `;` ("right") direction radical, the same one
+    /// `Alt+;` already uses to *navigate* to the window on the right
+    /// — splitting in the direction you'd later navigate to is the
+    /// same idea, just `Ctrl` instead of `Alt`.
+    SplitRight,
+    /// `Ctrl+w k` — splits the active window, showing the same buffer
+    /// in a new window below — mirrors `Alt+k` ("down") the same way
+    /// `SplitRight` mirrors `Alt+;`.
+    SplitBelow,
+    /// `Ctrl+w f` — closes the active window (not the buffer it
+    /// shows, which stays open, like Emacs) — distinct from `Ctrl+k`
+    /// (close the *buffer*).
+    CloseWindow,
+    /// `Ctrl+w s` — keeps only the active window, closing every
+    /// other one (buffers stay open).
+    OnlyWindow,
+    /// `Ctrl+w i` — resets every split in the whole layout to an even
+    /// 50/50 ratio (matches Vim's `Ctrl+w =`).
+    EqualizeWindows,
+    /// `Ctrl+w a` — grows the active window's share of its nearest
+    /// enclosing split.
+    GrowWindow,
+    /// `Ctrl+w d` — shrinks the active window's share of its nearest
+    /// enclosing split.
+    ShrinkWindow,
 }
 
 impl SystemAction {
@@ -214,6 +241,13 @@ impl SystemAction {
             SystemAction::MessageHistory => "message-history",
             SystemAction::ReviewOpen => "review-open",
             SystemAction::ReviewOpenPicker => "review-open-picker",
+            SystemAction::SplitRight => "split-right",
+            SystemAction::SplitBelow => "split-below",
+            SystemAction::CloseWindow => "close-window",
+            SystemAction::OnlyWindow => "only-window",
+            SystemAction::EqualizeWindows => "equalize-windows",
+            SystemAction::GrowWindow => "grow-window",
+            SystemAction::ShrinkWindow => "shrink-window",
         }
     }
 }
@@ -328,6 +362,17 @@ pub enum Action {
     /// entre as quais se alterna, do mesmo jeito que `Alt+Espaço` já
     /// alterna Insert/Visual — docs/keys.md §4.
     ToggleWrap,
+    /// `Alt+j`/`Alt+;`/`Alt+k`/`Alt+l` — move focus to the window to
+    /// the left/right/below/above (docs/keys.md §5.8,
+    /// docs/decisions/0015-janelas.md §3). Classe alternar (Alt):
+    /// switching which of two (or more) windows is focused, the same
+    /// idea `Alt+Espaço` applies to Insert/Visual. Produced by
+    /// `universal_action`, not a `[visual]`/`[insert]` table entry —
+    /// it has to work in every state the same way, not just one.
+    FocusWindowLeft,
+    FocusWindowRight,
+    FocusWindowDown,
+    FocusWindowUp,
 }
 
 impl Action {
@@ -371,6 +416,10 @@ impl Action {
             Action::ReviewPrevFile => "review-prev-file",
             Action::GotoHunk => "goto-hunk",
             Action::ToggleWrap => "toggle-wrap",
+            Action::FocusWindowLeft => "focus-window-left",
+            Action::FocusWindowRight => "focus-window-right",
+            Action::FocusWindowDown => "focus-window-down",
+            Action::FocusWindowUp => "focus-window-up",
             Action::DeleteForward
             | Action::DeleteBackward
             | Action::InsertChar(_)
@@ -1161,7 +1210,20 @@ pub(crate) fn plain_motion_for(object: Object) -> Option<Action> {
 /// que captura tudo via `[t]`.
 fn universal_action(key: Key) -> Option<Action> {
     if key.alt {
-        return None;
+        // Window navigation (docs/keys.md §5.8, docs/decisions/
+        // 0015-janelas.md §3) — the same direction radicals used
+        // everywhere else (j/;/k/l = left/right/down/up), just under
+        // Alt instead of unmodified or Ctrl. Checked here, not a
+        // `[visual]`/`[insert]` table entry, so it resolves in every
+        // state that falls through to `universal_action`
+        // (Insert/Visual/Review), not just one.
+        return match key.code {
+            KeyCode::Char('j') => Some(Action::FocusWindowLeft),
+            KeyCode::Char(';') => Some(Action::FocusWindowRight),
+            KeyCode::Char('k') => Some(Action::FocusWindowDown),
+            KeyCode::Char('l') => Some(Action::FocusWindowUp),
+            _ => None,
+        };
     }
     match key.code {
         KeyCode::Backspace => Some(Action::DeleteBackward),
@@ -1810,6 +1872,88 @@ mod tests {
             Some(SystemAction::HistoryDelete)
         );
         assert_eq!(machine.system_prefix_action("tempo", Key::char('x')), None);
+    }
+
+    #[test]
+    fn prefixo_de_sistema_ctrl_w_resolve_as_sub_teclas_de_janela() {
+        let machine = Machine::new();
+
+        assert_eq!(machine.system_action(Key::char('w')), None);
+        assert_eq!(
+            machine.system_prefix(Key::char('w')),
+            Some("janela".to_string())
+        );
+
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char(';')),
+            Some(SystemAction::SplitRight)
+        );
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char('k')),
+            Some(SystemAction::SplitBelow)
+        );
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char('f')),
+            Some(SystemAction::CloseWindow)
+        );
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char('s')),
+            Some(SystemAction::OnlyWindow)
+        );
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char('i')),
+            Some(SystemAction::EqualizeWindows)
+        );
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char('a')),
+            Some(SystemAction::GrowWindow)
+        );
+        assert_eq!(
+            machine.system_prefix_action("janela", Key::char('d')),
+            Some(SystemAction::ShrinkWindow)
+        );
+        assert_eq!(machine.system_prefix_action("janela", Key::char('x')), None);
+    }
+
+    #[test]
+    fn alt_direction_focuses_a_window_in_insert_visual_and_review() {
+        // docs/keys.md §5.8: the "alternar" class works in every
+        // state that falls through to `universal_action` — not a
+        // `[visual]`/`[insert]` table entry, so one assertion per
+        // state is the only way to confirm it isn't accidentally
+        // tied to just one of them.
+        let mut machine = Machine::new();
+        assert_eq!(
+            machine.handle_key(Key::alt_char('j'), false),
+            vec![Action::FocusWindowLeft]
+        );
+        assert_eq!(
+            machine.handle_key(Key::alt_char(';'), false),
+            vec![Action::FocusWindowRight]
+        );
+        assert_eq!(
+            machine.handle_key(Key::alt_char('k'), false),
+            vec![Action::FocusWindowDown]
+        );
+        assert_eq!(
+            machine.handle_key(Key::alt_char('l'), false),
+            vec![Action::FocusWindowUp]
+        );
+
+        machine.handle_key(Key::enter(), false); // Visual -> Insert
+        assert_eq!(machine.state(), ModalState::Insert);
+        assert_eq!(
+            machine.handle_key(Key::alt_char('j'), false),
+            vec![Action::FocusWindowLeft]
+        );
+
+        machine.handle_key(Key::alt_char(' '), false); // Insert -> Visual
+        machine.enter_review();
+        assert_eq!(machine.state(), ModalState::Review);
+        assert_eq!(
+            machine.handle_key(Key::alt_char('j'), false),
+            vec![Action::FocusWindowLeft]
+        );
     }
 
     #[test]
