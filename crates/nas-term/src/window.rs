@@ -225,6 +225,36 @@ impl WindowTree {
         }
     }
 
+    /// A leaf window on the other side of the nearest enclosing
+    /// `Split` from `target` — used by the review feature to find
+    /// "the window beside the review" (`g h`,
+    /// docs/decisions/0015-windows.md §5) without hard-coding a
+    /// remembered id, so it still finds the right window even if its
+    /// side of the split has since been divided further itself. Same
+    /// recursion shape as `resize_within`: only a direct leaf child of
+    /// a `Split` counts as found, so a deeper nesting keeps looking
+    /// for the *nearest* enclosing split, not the outermost one.
+    /// `None` if `target` isn't in the tree, or has no enclosing
+    /// split (it's the only window).
+    pub fn sibling(&self, target: WindowId) -> Option<WindowId> {
+        match self {
+            WindowTree::Leaf(_) => None,
+            WindowTree::Split { first, second, .. } => {
+                if let WindowTree::Leaf(id) = first.as_ref()
+                    && *id == target
+                {
+                    return first_leaf(second);
+                }
+                if let WindowTree::Leaf(id) = second.as_ref()
+                    && *id == target
+                {
+                    return first_leaf(first);
+                }
+                first.sibling(target).or_else(|| second.sibling(target))
+            }
+        }
+    }
+
     /// Every leaf's on-screen `Rect` within `area` — the geometric
     /// realization of the tree, used both to draw each window
     /// (`ui::draw`) and to find "the window to the left/right/below/
@@ -324,6 +354,17 @@ impl WindowTree {
                 }
             },
         }
+    }
+}
+
+/// The first leaf found in `tree`, in layout order — always `Some`
+/// for a real `WindowTree` (a tree with no leaf at all can't exist:
+/// every `Split` has two children, and the only way to build one is
+/// `WindowTree::split`, which always starts from an existing leaf).
+fn first_leaf(tree: &WindowTree) -> Option<WindowId> {
+    match tree {
+        WindowTree::Leaf(id) => Some(*id),
+        WindowTree::Split { first, .. } => first_leaf(first),
     }
 }
 
@@ -485,6 +526,34 @@ mod tests {
             ratio2 > 0.5,
             "growing the first child should grow ratio, got {ratio2}"
         );
+    }
+
+    #[test]
+    fn sibling_of_a_direct_leaf_child_is_the_other_side() {
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        assert_eq!(tree.sibling(WindowId(0)), Some(WindowId(1)));
+        assert_eq!(tree.sibling(WindowId(1)), Some(WindowId(0)));
+    }
+
+    #[test]
+    fn sibling_of_a_nested_window_is_the_nearest_enclosing_splits_other_side() {
+        // 0 | (1 / 2): splitting 1 again gives 0 a sibling subtree
+        // with two leaves (1 and 2) — 0's sibling should be a leaf
+        // from that subtree (the first one), not an ambiguous "both".
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        tree.split(WindowId(1), Axis::Vertical, WindowId(2));
+        assert_eq!(tree.sibling(WindowId(0)), Some(WindowId(1)));
+        // 1 and 2's nearest enclosing split is each other, not 0.
+        assert_eq!(tree.sibling(WindowId(1)), Some(WindowId(2)));
+        assert_eq!(tree.sibling(WindowId(2)), Some(WindowId(1)));
+    }
+
+    #[test]
+    fn sibling_of_the_only_window_is_none() {
+        let tree = WindowTree::leaf(WindowId(0));
+        assert_eq!(tree.sibling(WindowId(0)), None);
     }
 
     #[test]

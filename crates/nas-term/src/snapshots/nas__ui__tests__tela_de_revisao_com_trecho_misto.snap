@@ -1,24 +1,24 @@
 ---
 source: crates/nas-term/src/ui.rs
-assertion_line: 865
+assertion_line: 1378
 expression: rendered
 ---
-1 Revisão — 1 arquivo(s), 1 trecho(s), 0 já revisado(s)                         
-2                                                                               
-3 === /projeto/a.txt ===                                                 
-4 /projeto/a.txt:2  misto (IA (claude-code, sessão sessao-1) [confirmada]
-5 -linha2                                                                       
-6 +LINHA2X                                                                      
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-                                                                                
-[Revisão] [sem nome] [+]                                                     1:1
+1 linha1                                │1 Revisão — 1 arquivo(s), 1 trecho(s), 
+2 LINHA2X                               │2                                      
+3 linha3                                │3 === /projeto/a.txt ===        
+4                                       │4 /projeto/a.txt:2  misto (IA (c
+                                        │5 -linha2                              
+                                        │6 +LINHA2X                             
+                                        │                                       
+                                        │                                       
+                                        │                                       
+                                        │                                       
+                                        │                                       
+                                        │                                       
+                                        │                                       
+                                        │                                       
+                                        │                                       
+/projeto/a.txt                2:8│[Revisão] [sem nome] [+]            1:1
   revisão                                                                       
 H arquivo             RET aceitar o trecho  h trecho                            
 u rejeitar o trecho                                                             
