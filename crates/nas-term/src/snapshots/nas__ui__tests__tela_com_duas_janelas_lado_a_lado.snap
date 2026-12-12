@@ -1,0 +1,9 @@
+---
+source: crates/nas-term/src/ui.rs
+assertion_line: 2111
+expression: rendered
+---
+1 ola mundo    │1 ola mundo   
+               │              
+               │              
+…ome] [+]  1:10│…me] [+]  1:10

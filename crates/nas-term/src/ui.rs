@@ -2085,4 +2085,78 @@ mod tests {
         let rendered = render_to_string(&mut app, 50, 6);
         insta::assert_snapshot!(rendered);
     }
+
+    // docs/decisions/0015-janelas.md §4 — rendering every window, not
+    // just the active one.
+
+    #[test]
+    fn tela_com_duas_janelas_lado_a_lado() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
+        for ch in "ola mundo".chars() {
+            document.insert_char(&mut scratch_cursor, ch);
+        }
+        let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE)); // Ctrl+w ; : split-right
+
+        let rendered = render_to_string(&mut app, 30, 5);
+        insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn tela_com_tres_janelas_em_l() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE)); // split-right
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)); // split-below (on the right window)
+
+        let rendered = render_to_string(&mut app, 30, 7);
+        insta::assert_snapshot!(rendered);
+    }
+
+    #[test]
+    fn active_windows_status_line_is_reversed_the_other_is_dimmed() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::style::Modifier as StyleModifier;
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE)); // split-right: active is now the right window
+
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).expect("terminal de teste");
+        terminal
+            .draw(|frame| draw(frame, &mut app))
+            .expect("desenhar");
+        let buffer = terminal.backend().buffer();
+
+        // width 20, ratio 0.5: left window is columns 0..10, a
+        // 1-column separator at 10, the right (active) window is
+        // columns 11..20 — see WindowTree::collect_rects. Row 2 is
+        // each window's own status line (content gets rows 0..2 of a
+        // 3-row-tall windows_area; the 4th row is the echo area).
+        let status_row = 2;
+        let left_status = &buffer[(0u16, status_row)];
+        let right_status = &buffer[(11u16, status_row)];
+        assert!(
+            !left_status.modifier.contains(StyleModifier::REVERSED),
+            "the inactive window's status line should not be reversed"
+        );
+        assert!(
+            right_status.modifier.contains(StyleModifier::REVERSED),
+            "the active window's status line should be reversed"
+        );
+    }
 }
