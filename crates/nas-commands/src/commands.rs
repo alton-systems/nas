@@ -502,7 +502,15 @@ fn edit(ctx: &mut CommandContext, args: EditArgs) -> Result<EditResult, CommandE
     let to = from + needle.len();
 
     let document = ctx.workspace.document_mut(&path).expect("checado acima");
-    let change = document.replace_region(from, to, &args.new_text);
+    // No window/cursor involved — the AI tool surface (ADR 0006), not
+    // an editing window — so a throwaway `Cursor` just satisfies the
+    // signature (docs/decisions/0015-janelas.md §1).
+    let change = document.replace_region(
+        &mut nas_editor::Cursor::at_start(),
+        from,
+        to,
+        &args.new_text,
+    );
     if let Some(tracking_warning) =
         ctx.workspace
             .record_change(ctx.author.clone(), "edit", &path, &change)?
@@ -699,7 +707,7 @@ fn create_file(
             .workspace
             .document_mut(&path)
             .expect("acabou de ser criado");
-        let change = document.replace_all(content);
+        let change = document.replace_all(&mut nas_editor::Cursor::at_start(), content);
         document.save()?;
         ctx.workspace.record_last_save(&path, content, &ctx.author);
         if let Some(tracking_warning) =
