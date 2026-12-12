@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use nas_editor::{Document, TextChange};
+use nas_editor::{Cursor, Document, TextChange};
 use nas_history::{Author, Journal};
 
 use crate::error::CommandError;
@@ -328,13 +328,17 @@ impl Workspace {
     /// Mesma observação de `current_content_for` sobre `path` já
     /// canônico.
     pub fn write_file(&mut self, path: &str, content: &str) -> Result<TextChange, CommandError> {
+        // No window/cursor is involved here — this is the AI tool
+        // surface (ADR 0006), not an editing window — so a throwaway
+        // `Cursor` just satisfies `replace_all`'s signature; nothing
+        // reads it back (docs/decisions/0015-janelas.md §1).
         if let Some(document) = self.documents.get_mut(Path::new(path)) {
-            let change = document.replace_all(content);
+            let change = document.replace_all(&mut Cursor::at_start(), content);
             document.save()?;
             return Ok(change);
         }
         let mut document = Document::open(path)?;
-        let change = document.replace_all(content);
+        let change = document.replace_all(&mut Cursor::at_start(), content);
         document.save()?;
         self.documents.insert(PathBuf::from(path), document);
         Ok(change)
