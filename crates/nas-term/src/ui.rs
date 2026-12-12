@@ -417,7 +417,7 @@ fn draw_gutter(
 }
 
 fn draw_content(frame: &mut Frame, area: Rect, app: &App, rows: &[crate::wrap::VisualRow]) {
-    let selection = app.document().selection_range();
+    let selection = app.document().selection_range(app.cursor());
     let is_review = app.modal.state() == ModalState::Review;
 
     // Uma consulta só, cobrindo a tela inteira (item 2 do roadmap da
@@ -645,7 +645,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     };
     let name = format!("[{}] {name}{modified}", app.modal.status_label());
 
-    let position = app.document().cursor_position();
+    let position = app.document().cursor_position(app.cursor());
     let position_text = format!("{}:{}", position.line + 1, position.column + 1);
     let position_width = (position_text.chars().count() as u16).min(area.width);
 
@@ -851,8 +851,8 @@ fn truncate_left(s: &str, max_width: usize) -> String {
 /// a coluna de tela dentro dela (`wrap::screen_column`, que soma a
 /// indentação de volta numa continuação).
 fn place_cursor(frame: &mut Frame, content_area: Rect, app: &App, rows: &[crate::wrap::VisualRow]) {
-    let position = app.document().cursor_position();
-    let cursor_global = app.document().cursor_offset();
+    let position = app.document().cursor_position(app.cursor());
+    let cursor_global = app.cursor().position;
     let line_start = app.document().line_start_offset(position.line);
     let local_char = cursor_global - line_start;
 
@@ -1041,10 +1041,15 @@ mod tests {
     #[test]
     fn tela_com_acentos_emoji_e_cjk() {
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "café 🙂日本語".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         let rendered = render_to_string(&mut app, 30, 6);
         insta::assert_snapshot!(rendered);
@@ -1066,10 +1071,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
@@ -1088,10 +1098,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
 
@@ -1104,10 +1119,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
 
@@ -1255,8 +1275,14 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        app.document_mut().goto_line(2);
-        app.document_mut().move_to_line_end();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.goto_line(cursor, 2);
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_line_end(cursor);
+        }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // Visual -> Insert
         app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::ALT)); // Insert -> Visual
@@ -1335,10 +1361,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         // Ctrl+b com uma consulta bem longa: "nenhum buffer encontrado
         // para <consulta>" fica maior que qualquer terminal razoável.
@@ -1373,10 +1404,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
@@ -1398,10 +1434,15 @@ mod tests {
         use ratatui::style::Modifier as StyleModifier;
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
 
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
@@ -1409,7 +1450,7 @@ mod tests {
         for _ in 0..3 {
             app.handle_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::NONE));
         }
-        assert_eq!(app.document().selection_range(), Some((0, 3)));
+        assert_eq!(app.document().selection_range(app.cursor()), Some((0, 3)));
 
         let backend = TestBackend::new(30, 3);
         let mut terminal = Terminal::new(backend).expect("terminal de teste");
@@ -1530,10 +1571,15 @@ mod tests {
 
     fn app_with_wrap_on(content: &str) -> App {
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in content.chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
         app.attach_config(
             nas_config::Config {
                 wrap: nas_config::WrapOption::On,
@@ -1609,7 +1655,10 @@ mod tests {
         // Char 11 é o início de "abcdefghij" — exatamente a fronteira
         // entre os dois segmentos (o espaço, char 10, é descartado da
         // quebra).
-        app.document_mut().set_cursor(11);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.set_cursor(cursor, 11);
+        }
 
         let backend = TestBackend::new(12, 4);
         let mut terminal = Terminal::new(backend).expect("terminal de teste");
@@ -1635,7 +1684,10 @@ mod tests {
         let mut app = app_with_wrap_on("0123456789 abcdefghij");
         // Char 10 é o próprio espaço descartado: "0123456789" termina
         // em 10, "abcdefghij" começa em 11.
-        app.document_mut().set_cursor(10);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.set_cursor(cursor, 10);
+        }
 
         let backend = TestBackend::new(12, 4);
         let mut terminal = Terminal::new(backend).expect("terminal de teste");
@@ -1663,7 +1715,10 @@ mod tests {
         use ratatui::style::Modifier as StyleModifier;
 
         let mut app = app_with_wrap_on("0123456789 abcdefghij");
-        app.document_mut().select_all();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.select_all(cursor);
+        }
 
         let backend = TestBackend::new(12, 4);
         let mut terminal = Terminal::new(backend).expect("terminal de teste");
@@ -1716,10 +1771,15 @@ mod tests {
     #[test]
     fn line_numbers_desligado_remove_a_coluna_da_regua() {
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
         app.attach_config(
             nas_config::Config {
                 line_numbers: false,
@@ -1837,10 +1897,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "ola mundo".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
 
         let rendered = render_to_string(&mut app, 50, 6);
@@ -1875,10 +1940,15 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut document = Document::empty();
+        let mut scratch_cursor = nas_editor::Cursor::at_start();
         for ch in "um\ndois\ntres".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut scratch_cursor, ch);
         }
         let mut app = App::with_layout(document, Layout::Qwerty);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         for c in "goto-line abc".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
