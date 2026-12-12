@@ -321,15 +321,18 @@ struct ReviewHunk {
 }
 
 /// Uma revisão aberta (`Ctrl+t v`/`Ctrl+t V`) — docs/decisions/0008-modo-de-revisao.md
-/// §1/§5, docs/decisions/0015-windows.md §5 (PR 2). `buffer_index` é
-/// o buffer sintético (sempre o mais recente a ser criado; removido
-/// ao sair — `end_review_session`). `window_id` é a janela que mostra
-/// esse buffer (a revisão só é interativa — aceitar/rejeitar/navegar
-/// — enquanto ela é a janela ativa; `App::sync_modal_for_active_window`
-/// mantém o estado modal em sincronia com o foco). `origin_window` é
-/// a janela que estava ativa quando `Ctrl+t v` abriu esta sessão — o
-/// alvo preferido de `g h` (`App::review_goto`), contanto que ainda
-/// exista.
+/// §1/§5. `buffer_index` é o buffer sintético (sempre o mais recente
+/// a ser criado; removido ao sair).
+///
+/// docs/decisions/0015-windows.md §5 (PR 2) extends this: `window_id`
+/// is the window showing that buffer — review is only interactive
+/// (accept/reject/navigate) while it's the active window;
+/// `App::sync_modal_for_active_window` keeps the modal state in sync
+/// with focus. `origin_window` is the window that was active when
+/// `Ctrl+t v` opened this session — `App::review_goto`'s (`g h`)
+/// preferred target, as long as it still exists. Removing the buffer
+/// itself is now `end_review_session`'s job, not `close_review`'s
+/// alone.
 struct ReviewSession {
     from_checkpoint: String,
     started_at: u64,
@@ -2891,13 +2894,14 @@ impl App {
         }
     }
 
-    /// O índice do buffer de `path` — o já aberto com esse caminho (ou
-    /// chave canônica equivalente), se houver, senão um novo, lido do
-    /// disco. Não decide qual janela mostra o resultado (nem toca em
-    /// nenhuma) — `open_file` (janela ativa) e `review_goto` (janela
-    /// irmã, docs/decisions/0015-windows.md §5, PR 2) decidem isso
-    /// cada um à sua maneira. Assume `path` não vazio (quem chama com
-    /// entrada do usuário, como `open_file`, já checou).
+    /// The buffer index for `path` — the one already open under that
+    /// path (or an equivalent canonical key), if there is one, else a
+    /// new one read from disk. Doesn't decide which window shows the
+    /// result, or touch any window at all — `open_file` (the active
+    /// window) and `review_goto` (the sibling window,
+    /// docs/decisions/0015-windows.md §5, PR 2) each make that call
+    /// their own way. Assumes `path` isn't empty (a caller passing
+    /// user input, like `open_file`, already checked).
     fn resolve_or_open_buffer(&mut self, path: &str) -> Result<usize, String> {
         let resolved = expand_path(path);
 
@@ -9817,6 +9821,32 @@ mod tests {
             "closing the review window ends the session"
         );
         assert_eq!(app.modal.state(), ModalState::Visual);
+    }
+
+    #[test]
+    fn esc_from_the_review_window_ends_the_session_and_collapses_the_split() {
+        let (mut app, code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        assert_eq!(app.windows.len(), 2);
+        let code_cursor_before = app.windows.get(code_window).unwrap().cursor;
+
+        app.handle_key(key(KeyCode::Esc));
+
+        assert_eq!(
+            app.windows.len(),
+            1,
+            "Esc collapses the split back to the code window"
+        );
+        assert_eq!(app.active_window, code_window);
+        assert!(
+            app.review.is_none(),
+            "Esc from the review window ends the session"
+        );
+        assert_eq!(app.modal.state(), ModalState::Visual);
+        assert_eq!(
+            app.windows.get(code_window).unwrap().cursor,
+            code_cursor_before,
+            "the code window's own cursor is untouched"
+        );
     }
 
     #[test]
