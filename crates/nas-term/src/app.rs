@@ -920,8 +920,12 @@ impl App {
             .windows
             .get(self.active_window)
             .expect("active_window always points at an existing window");
-        let (buffer, cursor, scroll, scroll_left) =
-            (source.buffer, source.cursor, source.scroll, source.scroll_left);
+        let (buffer, cursor, scroll, scroll_left) = (
+            source.buffer,
+            source.cursor,
+            source.scroll,
+            source.scroll_left,
+        );
         let new_window = self.windows.insert(crate::window::Window::new(buffer));
         let created = self
             .windows
@@ -1061,13 +1065,6 @@ impl App {
             .get_mut(window_id)
             .expect("window_id always points at an existing window");
         (&mut buffers[buffer].document, window)
-    }
-
-    /// Destacador de sintaxe do buffer ativo (docs/decisions/0010) —
-    /// `ui::draw_content` lê daqui a cada frame; nunca sabe de
-    /// `Document::take_pending_changes` (ver `sync_highlighters`).
-    pub fn highlighter(&self) -> &nas_syntax::Highlighter {
-        self.highlighter_for_window(self.active_window)
     }
 
     /// `window_id`'s own highlighter (really: its buffer's — the
@@ -1225,20 +1222,14 @@ impl App {
         }
     }
 
-    /// As linhas visuais que cabem numa tela de `width` x `height`
-    /// células, a partir da rolagem atual do buffer ativo — base
-    /// única pra régua, conteúdo e posição do cursor (`ui::draw`),
-    /// pra nunca quebrar a mesma linha duas vezes com resultado
-    /// diferente no mesmo frame.
-    pub fn visible_visual_rows(&self, width: usize, height: usize) -> Vec<crate::wrap::VisualRow> {
-        self.visible_visual_rows_for_window(self.active_window, width, height)
-    }
-
-    /// `visible_visual_rows`, for an arbitrary window — every visible
-    /// window wraps/scrolls at its own `Rect`'s width/height, not the
-    /// active window's (docs/decisions/0015-janelas.md §4/§6: this is
-    /// still a pure function of `(text, width)`, so showing N windows
-    /// on one buffer costs N cheap calls here, not N re-parses).
+    /// The visual rows that fit a `width` x `height` screen for an
+    /// arbitrary window — base for gutter, content and cursor
+    /// placement (`ui::draw`), never computed twice with a different
+    /// result for the same frame. Every visible window wraps/scrolls
+    /// at its own `Rect`'s width/height, not just the active window's
+    /// (docs/decisions/0015-janelas.md §4/§6: this is still a pure
+    /// function of `(text, width)`, so showing N windows on one
+    /// buffer costs N cheap calls here, not N re-parses).
     pub fn visible_visual_rows_for_window(
         &self,
         window_id: crate::window::WindowId,
@@ -3043,19 +3034,14 @@ impl App {
         self.flush_history();
     }
 
-    /// Ajusta a rolagem do buffer ativo para que o cursor fique visível
-    /// numa área de `width` x `height` células.
-    pub fn ensure_cursor_visible(&mut self, width: usize, height: usize) {
-        self.ensure_cursor_visible_for_window(self.active_window, width, height);
-    }
-
-    /// `ensure_cursor_visible`, for an arbitrary window — every
-    /// visible window must stay scrolled to its own cursor every
-    /// frame, not just the active one (docs/decisions/0015-janelas.md
-    /// §4); only updates `last_viewport` for the active window, since
-    /// that field exists purely so keyboard-driven movement (Page
-    /// Up/Down, visual-line Up/Down) on the active window knows its
-    /// own last-drawn size without waiting for the next frame.
+    /// Adjusts an arbitrary window's scroll so its own cursor stays
+    /// visible in a `width` x `height` area — every visible window
+    /// must stay scrolled to its own cursor every frame, not just the
+    /// active one (docs/decisions/0015-janelas.md §4); only updates
+    /// `last_viewport` for the active window, since that field exists
+    /// purely so keyboard-driven movement (Page Up/Down, visual-line
+    /// Up/Down) on the active window knows its own last-drawn size
+    /// without waiting for the next frame.
     pub fn ensure_cursor_visible_for_window(
         &mut self,
         window_id: crate::window::WindowId,
@@ -8564,7 +8550,9 @@ mod tests {
 
         let after = app.document().full_text();
         let forty_two = after.find("42").expect("o '42' depois da edição") as u32;
-        let spans = app.highlighter().highlights(&after, 0..after.len() as u32);
+        let spans = app
+            .highlighter_for_window(app.active_window)
+            .highlights(&after, 0..after.len() as u32);
         assert!(
             spans
                 .iter()
@@ -8986,7 +8974,7 @@ mod tests {
             let (doc, cursor) = app.document_and_cursor_mut();
             doc.move_to_buffer_start(cursor);
         }
-        app.ensure_cursor_visible(10, 5); // largura 10: quebra em dois segmentos.
+        app.ensure_cursor_visible_for_window(app.active_window, 10, 5); // largura 10: quebra em dois segmentos.
 
         app.handle_key(key(KeyCode::Char('k'))); // move-down
         assert_eq!(
@@ -9040,7 +9028,7 @@ mod tests {
             let (doc, cursor) = app.document_and_cursor_mut();
             doc.move_to_buffer_start(cursor);
         }
-        app.ensure_cursor_visible(20, 10); // tela de 10 linhas, sem quebra.
+        app.ensure_cursor_visible_for_window(app.active_window, 20, 10); // tela de 10 linhas, sem quebra.
 
         app.handle_key(key(KeyCode::PageDown));
         assert_eq!(app.document().cursor_position(app.cursor()).line, 10);
@@ -9064,13 +9052,13 @@ mod tests {
             doc.set_cursor(cursor, trimmed.chars().count() / 2);
         }
 
-        app.ensure_cursor_visible(40, 5);
+        app.ensure_cursor_visible_for_window(app.active_window, 40, 5);
         // "Redimensiona" pro conteúdo caber numa tela mais estreita —
         // a mesma chamada de sempre (`ui::draw` chama isto a cada
         // frame com o tamanho atual), só com uma largura menor.
-        app.ensure_cursor_visible(8, 5);
+        app.ensure_cursor_visible_for_window(app.active_window, 8, 5);
 
-        let rows = app.visible_visual_rows(8, 5);
+        let rows = app.visible_visual_rows_for_window(app.active_window, 8, 5);
         let position = app.document().cursor_position(app.cursor());
         let cursor_global = app.cursor().position;
         let line_start = app.document().line_start_offset(position.line);
@@ -9102,21 +9090,21 @@ mod tests {
             let (doc, cursor) = app.document_and_cursor_mut();
             doc.move_to_buffer_start(cursor);
         }
-        app.ensure_cursor_visible(10, 1);
+        app.ensure_cursor_visible_for_window(app.active_window, 10, 1);
         assert_eq!(
             app.windows.get(app.active_window).unwrap().scroll,
             crate::wrap::ScrollAnchor { line: 0, sub: 0 }
         );
 
         app.handle_key(key(KeyCode::Char('k'))); // move-down
-        app.ensure_cursor_visible(10, 1);
+        app.ensure_cursor_visible_for_window(app.active_window, 10, 1);
         assert_eq!(
             app.windows.get(app.active_window).unwrap().scroll,
             crate::wrap::ScrollAnchor { line: 0, sub: 1 }
         );
 
         app.handle_key(key(KeyCode::Char('l'))); // move-up
-        app.ensure_cursor_visible(10, 1);
+        app.ensure_cursor_visible_for_window(app.active_window, 10, 1);
         assert_eq!(
             app.windows.get(app.active_window).unwrap().scroll,
             crate::wrap::ScrollAnchor { line: 0, sub: 0 }
@@ -9151,27 +9139,247 @@ mod tests {
             let (doc, cursor) = app.document_and_cursor_mut();
             doc.move_to_buffer_end(cursor);
         }
-        app.ensure_cursor_visible(80, 40);
+        app.ensure_cursor_visible_for_window(app.active_window, 80, 40);
 
         let start = std::time::Instant::now();
         // "rolar": recalcula as linhas visuais da tela, como
         // `ui::draw` faria a cada frame.
         for _ in 0..20 {
-            app.ensure_cursor_visible(80, 40);
-            let _ = app.visible_visual_rows(80, 40);
+            app.ensure_cursor_visible_for_window(app.active_window, 80, 40);
+            let _ = app.visible_visual_rows_for_window(app.active_window, 80, 40);
         }
         // "digitar": uma inserção de verdade, no fim do arquivo.
         {
             let (doc, cursor) = app.document_and_cursor_mut();
             doc.insert_char(cursor, '!');
         }
-        app.ensure_cursor_visible(80, 40);
-        let _ = app.visible_visual_rows(80, 40);
+        app.ensure_cursor_visible_for_window(app.active_window, 80, 40);
+        let _ = app.visible_visual_rows_for_window(app.active_window, 80, 40);
         let elapsed = start.elapsed();
 
         assert!(
             elapsed < std::time::Duration::from_millis(150),
             "rolar e digitar num markdown de 1 MB levou {elapsed:?} — deveria ser imperceptível"
+        );
+    }
+
+    // docs/decisions/0015-janelas.md — windows and splits.
+
+    #[test]
+    fn split_right_and_split_below_create_a_new_window_on_the_same_buffer() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "abc");
+        let first = app.active_window;
+        let buffer = app.windows.get(first).unwrap().buffer;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // Ctrl+w ; : split-right
+        assert_eq!(app.windows.len(), 2);
+        let second = app.active_window;
+        assert_ne!(second, first, "split-right focuses the new window");
+        assert_eq!(app.windows.get(second).unwrap().buffer, buffer);
+        assert_eq!(
+            app.windows.get(second).unwrap().cursor,
+            app.windows.get(first).unwrap().cursor,
+            "a freshly split window starts with the same cursor as the one it split from"
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('k'))); // Ctrl+w k : split-below
+        assert_eq!(app.windows.len(), 3);
+        let third = app.active_window;
+        assert_ne!(third, second, "split-below also focuses the new window");
+        assert_eq!(app.windows.get(third).unwrap().buffer, buffer);
+    }
+
+    #[test]
+    fn close_window_refuses_to_close_the_last_window_but_closes_any_other() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('f'))); // Ctrl+w f : close-window
+        assert_eq!(app.windows.len(), 1, "the only window never closes");
+        assert!(app.status_message.is_some());
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right
+        assert_eq!(app.windows.len(), 2);
+        let second = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('f'))); // close-window: closes `second`
+        assert_eq!(app.windows.len(), 1);
+        assert_ne!(app.active_window, second);
+    }
+
+    #[test]
+    fn only_this_window_closes_every_other_window_but_keeps_the_buffer_open() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('k'))); // split-below
+        assert_eq!(app.windows.len(), 3);
+        let active = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('s'))); // Ctrl+w s : only-window
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.active_window, active);
+        assert_eq!(
+            app.buffers.len(),
+            1,
+            "only-window closes windows, not the buffer they all shared"
+        );
+    }
+
+    #[test]
+    fn ctrl_w_grow_shrink_and_equalize_change_the_split_ratio() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right; active is the second (right) child
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('a'))); // Ctrl+w a : grow-window
+        let crate::window::WindowTree::Split { ratio, .. } = &app.layout else {
+            panic!("expected a two-way split, got {:?}", app.layout);
+        };
+        assert!(
+            *ratio < 0.5,
+            "growing the second child shrinks the first child's share"
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('i'))); // Ctrl+w i : equalize-windows
+        let crate::window::WindowTree::Split { ratio, .. } = &app.layout else {
+            panic!("expected a two-way split, got {:?}", app.layout);
+        };
+        assert_eq!(*ratio, 0.5);
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('d'))); // Ctrl+w d : shrink-window
+        let crate::window::WindowTree::Split { ratio, .. } = &app.layout else {
+            panic!("expected a two-way split, got {:?}", app.layout);
+        };
+        assert!(
+            *ratio > 0.5,
+            "shrinking the second child grows the first child's share"
+        );
+    }
+
+    #[test]
+    fn alt_direction_focuses_the_geometrically_adjacent_window() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        let left = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right: active becomes the window on the right
+        let right = app.active_window;
+        assert_ne!(left, right);
+
+        app.handle_key(alt_key(KeyCode::Char('j'))); // Alt+j: focus-window-left
+        assert_eq!(app.active_window, left);
+
+        app.handle_key(alt_key(KeyCode::Char(';'))); // Alt+;: focus-window-right
+        assert_eq!(app.active_window, right);
+
+        // Nothing further right of the rightmost window: a no-op.
+        app.handle_key(alt_key(KeyCode::Char(';')));
+        assert_eq!(app.active_window, right);
+    }
+
+    #[test]
+    fn editing_in_one_window_shifts_the_other_windows_cursor_past_an_insertion() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "hello world");
+        let first = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right: a second window on the same buffer
+        let second = app.active_window;
+
+        // The first window's cursor sits right at the start of
+        // "world" (position 6) — entirely after where the second
+        // window is about to type.
+        app.windows.get_mut(first).unwrap().cursor.position = 6;
+
+        app.active_window = second;
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g'))); // go to buffer start
+        type_text(&mut app, "XX");
+
+        assert_eq!(text(&app), "XXhello world");
+        // The editing window's own cursor lands right after what it
+        // just typed — unchanged from single-window behavior.
+        assert_eq!(app.windows.get(second).unwrap().cursor.position, 2);
+        // The other window's cursor shifts forward by the same two
+        // characters, still sitting right at the start of "world".
+        assert_eq!(app.windows.get(first).unwrap().cursor.position, 8);
+    }
+
+    #[test]
+    fn editing_in_one_window_collapses_the_other_windows_cursor_inside_a_deleted_range() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "hello world");
+        let first = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right
+        let second = app.active_window;
+
+        // The first window's cursor sits in the middle of "hello"
+        // (position 2) — a position the second window is about to
+        // delete out from under it entirely.
+        app.windows.get_mut(first).unwrap().cursor.position = 2;
+
+        app.active_window = second;
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('g'))); // go to buffer start
+        app.handle_key(key(KeyCode::Char('s'))); // start-selection
+        for _ in 0..5 {
+            app.handle_key(key(KeyCode::Char(';'))); // extend across "hello"
+        }
+        app.handle_key(key(KeyCode::Char('d'))); // delete the selection
+
+        assert_eq!(text(&app), " world");
+        // Cursor::after_change's documented rule: a position inside a
+        // deleted range collapses to the start of the edit, for any
+        // window other than the one that performed it.
+        assert_eq!(app.windows.get(first).unwrap().cursor.position, 0);
+    }
+
+    #[test]
+    fn closing_a_buffer_shown_in_two_windows_falls_every_window_back_to_another_buffer() {
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        type_text(&mut app, "first buffer");
+        let first_window = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right: a second window on the same buffer
+        let second_window = app.active_window;
+        assert_eq!(
+            app.windows.get(first_window).unwrap().buffer,
+            app.windows.get(second_window).unwrap().buffer,
+        );
+
+        // A second, not-yet-shown buffer — pushed at the end, same
+        // order `open_file` always uses.
+        app.buffers.push(Buffer::new(Document::empty()));
+        assert_eq!(app.buffers.len(), 2);
+
+        app.handle_key(ctrl_key(KeyCode::Char('k'))); // close-buffer: unsaved, asks to confirm first
+        app.handle_key(ctrl_key(KeyCode::Char('k'))); // close-buffer again: closes without saving
+        assert_eq!(
+            app.buffers.len(),
+            1,
+            "closing the only other buffer leaves just the fallback"
+        );
+        assert_eq!(
+            app.windows.get(first_window).unwrap().buffer,
+            app.windows.get(second_window).unwrap().buffer,
+            "both windows fall back to the same remaining buffer"
         );
     }
 }

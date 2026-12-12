@@ -117,13 +117,6 @@ impl WindowTree {
         }
     }
 
-    pub fn contains(&self, id: WindowId) -> bool {
-        match self {
-            WindowTree::Leaf(leaf) => *leaf == id,
-            WindowTree::Split { first, second, .. } => first.contains(id) || second.contains(id),
-        }
-    }
-
     /// Replaces the leaf `target` with a `Split` of `target` (as
     /// `first`) and a new leaf `new_window` (as `second`), at an even
     /// 50/50 ratio. Does nothing if `target` isn't a leaf of this
@@ -504,6 +497,6 @@ mod tests {
         let WindowTree::Split { ratio, .. } = tree else {
             panic!("expected a split")
         };
-        assert!(ratio >= MIN_RATIO && ratio <= MAX_RATIO);
+        assert!((MIN_RATIO..=MAX_RATIO).contains(&ratio));
     }
 }
