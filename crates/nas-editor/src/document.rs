@@ -451,6 +451,16 @@ impl Document {
         self.rope.len_lines()
     }
 
+    /// O tamanho do buffer em caracteres — usado por quem precisa
+    /// clampar uma posição (`nas-term`, ao reposicionar o cursor de
+    /// toda janela que mostra este buffer depois de uma troca de
+    /// conteúdo inteira como `reload`/`replace_all`, onde um mapeamento
+    /// por `TextChange` não se aplica — ver docs/decisions/0015-
+    /// windows.md §1).
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
     /// O conteúdo inteiro do buffer — para capturar um checkpoint
     /// (docs/decisions/0005 §4: "conteúdo atual dos buffers em
     /// memória, salvos ou não").
