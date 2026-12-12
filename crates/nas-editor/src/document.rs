@@ -65,7 +65,7 @@ pub struct Position {
 /// A window's cursor over a `Document`: where it sits, and the other end
 /// of an active selection, if any. Pulled out of `Document` so that two
 /// windows can show the same buffer with independent cursors/selections
-/// (docs/decisions/0015-janelas.md §1) — `Document` still owns the rope
+/// (docs/decisions/0015-windows.md §1) — `Document` still owns the rope
 /// and every movement/editing *computation* (ADR 0001 keeps helix-core
 /// isolated behind it); `Cursor` just carries the per-window state that
 /// used to live as two fields directly on `Document`.
@@ -88,7 +88,7 @@ impl Cursor {
     /// editing window's own cursor is updated directly by whichever
     /// `Document` method performed the edit — this is only for every
     /// *other* window on the same buffer; see
-    /// docs/decisions/0015-janelas.md §1).
+    /// docs/decisions/0015-windows.md §1).
     ///
     /// Rule: a position strictly before `change.from` is unaffected. A
     /// position at or after `change.to` shifts by the same amount the
@@ -246,7 +246,7 @@ pub struct Document {
     /// consome poder confirmar que não perdeu nenhuma no caminho
     /// (`revision_antes + mudanças.len() == revision_depois`). A
     /// mesma fila agora também alimenta o ajuste de cursor das
-    /// janelas que não editaram (docs/decisions/0015-janelas.md §1,
+    /// janelas que não editaram (docs/decisions/0015-windows.md §1,
     /// `Cursor::after_change`) — um único percurso serve os dois
     /// consumidores.
     pending_changes: Vec<TextChange>,
@@ -2101,7 +2101,7 @@ mod tests {
         }
     }
 
-    // --- Cursor::after_change (new in docs/decisions/0015-janelas.md §1) ---
+    // --- Cursor::after_change (new in docs/decisions/0015-windows.md §1) ---
 
     fn text_change(from: usize, to: usize, removed: &str, inserted: &str) -> TextChange {
         TextChange {

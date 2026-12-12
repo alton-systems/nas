@@ -1,4 +1,4 @@
-//! Windows (splits): docs/decisions/0015-janelas.md.
+//! Windows (splits): docs/decisions/0015-windows.md.
 //!
 //! A `Window` is a view over a `Buffer` with its own cursor and
 //! scroll — the same buffer can be shown in more than one `Window` at
@@ -15,7 +15,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 
 /// Identifies an open buffer in `App::buffers` — a plain index today.
 /// Buffer removal (closing a buffer that is still shown in a window)
-/// is out of scope for this PR (docs/decisions/0015-janelas.md
+/// is out of scope for this PR (docs/decisions/0015-windows.md
 /// "Fora de escopo desta ADR") — `App::buffers` never shrinks or
 /// reorders yet, so an index is stable for as long as any `Window`
 /// can reference it. If/when closing a buffer needs to remove it
@@ -230,7 +230,7 @@ impl WindowTree {
     /// (`ui::draw`) and to find "the window to the left/right/below/
     /// above" (`App::focus_window`). No 4-sided border per window
     /// (that would cost 2 columns/2 rows of screen real estate per
-    /// window — rejected, docs/decisions/0015-janelas.md §4): a
+    /// window — rejected, docs/decisions/0015-windows.md §4): a
     /// `Horizontal` split reserves exactly 1 column between its two
     /// children for a thin separator line (see `separator_rects`); a
     /// `Vertical` split needs no separator of its own, since each

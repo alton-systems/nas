@@ -194,7 +194,7 @@ pub enum SystemAction {
     /// pra escolher qual usar como "antes" — mesma ADR, §1/§4.
     ReviewOpenPicker,
     /// `Ctrl+w ;` — splits the active window, showing the same buffer
-    /// in a new window to the right (docs/decisions/0015-janelas.md
+    /// in a new window to the right (docs/decisions/0015-windows.md
     /// §3): reuses the `;` ("right") direction radical, the same one
     /// `Alt+;` already uses to *navigate* to the window on the right
     /// — splitting in the direction you'd later navigate to is the
@@ -364,7 +364,7 @@ pub enum Action {
     ToggleWrap,
     /// `Alt+j`/`Alt+;`/`Alt+k`/`Alt+l` — move focus to the window to
     /// the left/right/below/above (docs/keys.md §5.8,
-    /// docs/decisions/0015-janelas.md §3). Classe alternar (Alt):
+    /// docs/decisions/0015-windows.md §3). Classe alternar (Alt):
     /// switching which of two (or more) windows is focused, the same
     /// idea `Alt+Espaço` applies to Insert/Visual. Produced by
     /// `universal_action`, not a `[visual]`/`[insert]` table entry —
@@ -1211,7 +1211,7 @@ pub(crate) fn plain_motion_for(object: Object) -> Option<Action> {
 fn universal_action(key: Key) -> Option<Action> {
     if key.alt {
         // Window navigation (docs/keys.md §5.8, docs/decisions/
-        // 0015-janelas.md §3) — the same direction radicals used
+        // 0015-windows.md §3) — the same direction radicals used
         // everywhere else (j/;/k/l = left/right/down/up), just under
         // Alt instead of unmodified or Ctrl. Checked here, not a
         // `[visual]`/`[insert]` table entry, so it resolves in every
@@ -1875,7 +1875,7 @@ mod tests {
     }
 
     #[test]
-    fn prefixo_de_sistema_ctrl_w_resolve_as_sub_teclas_de_janela() {
+    fn ctrl_w_system_prefix_resolves_window_sub_keys() {
         let machine = Machine::new();
 
         assert_eq!(machine.system_action(Key::char('w')), None);

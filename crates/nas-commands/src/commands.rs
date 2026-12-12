@@ -504,7 +504,7 @@ fn edit(ctx: &mut CommandContext, args: EditArgs) -> Result<EditResult, CommandE
     let document = ctx.workspace.document_mut(&path).expect("checado acima");
     // No window/cursor involved — the AI tool surface (ADR 0006), not
     // an editing window — so a throwaway `Cursor` just satisfies the
-    // signature (docs/decisions/0015-janelas.md §1).
+    // signature (docs/decisions/0015-windows.md §1).
     let change = document.replace_region(
         &mut nas_editor::Cursor::at_start(),
         from,

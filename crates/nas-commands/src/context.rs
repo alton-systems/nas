@@ -331,7 +331,7 @@ impl Workspace {
         // No window/cursor is involved here — this is the AI tool
         // surface (ADR 0006), not an editing window — so a throwaway
         // `Cursor` just satisfies `replace_all`'s signature; nothing
-        // reads it back (docs/decisions/0015-janelas.md §1).
+        // reads it back (docs/decisions/0015-windows.md §1).
         if let Some(document) = self.documents.get_mut(Path::new(path)) {
             let change = document.replace_all(&mut Cursor::at_start(), content);
             document.save()?;
