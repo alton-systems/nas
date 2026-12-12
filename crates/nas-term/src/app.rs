@@ -1568,8 +1568,14 @@ impl App {
         // open review session when the active window *is* the
         // review's own window (switching/closing/opening a file in
         // the *code* window beside it leaves review running
-        // untouched). `Ctrl+q` always ends it regardless of focus —
-        // the whole app is going away, not just one window.
+        // untouched). Unlike `Esc` (`close_review`), ending the
+        // session this way doesn't collapse the split: the window
+        // stays — `end_review_session`'s own fallback already pointed
+        // it at another buffer, and the action below (open a file,
+        // switch buffer, close the buffer) reuses that same window,
+        // same as it would for any other window. `Ctrl+q` always ends
+        // it regardless of focus — the whole app is going away, not
+        // just one window.
         // docs/decisions/0008-modo-de-revisao.md §5: "Ctrl+b"/"Ctrl+k"/
         // "Ctrl+q" continuam funcionando normalmente, mas a revisão não
         // fica um buffer órfão na lista depois.
@@ -1583,7 +1589,7 @@ impl App {
             );
         if ends_review_from_active_window || (self.review.is_some() && action == SystemAction::Quit)
         {
-            self.close_review();
+            self.end_review_session();
         }
 
         if action == SystemAction::Quit {
@@ -9623,6 +9629,449 @@ mod tests {
             app.windows.get(first_window).unwrap().buffer,
             app.windows.get(second_window).unwrap().buffer,
             "both windows fall back to the same remaining buffer"
+        );
+    }
+
+    // docs/decisions/0015-windows.md §5 (PR 2) — review in its own split.
+
+    /// Minimal fixture for the tests below: one AI edit to `a.txt`,
+    /// review already open via `Ctrl+t v` — so it's in its own
+    /// window, focused, split off from `code_window` (the window that
+    /// was active beforehand). Keeps the temp dirs alive for as long
+    /// as the caller holds onto the returned tuple.
+    fn app_with_review_open() -> (
+        App,
+        crate::window::WindowId,
+        PathBuf,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, project_dir.path(), state_home.path());
+        let code_window = app.active_window;
+        let (path, _manifest) = ai_checkpoint_and_disk(
+            &history_dir,
+            project_dir.path(),
+            "a.txt",
+            "antes\n",
+            "depois da ia\n",
+            "sessao-1",
+            1,
+        );
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('v')));
+        (app, code_window, path, project_dir, state_home)
+    }
+
+    #[test]
+    fn ctrl_t_v_opens_review_beside_the_code_and_focuses_it() {
+        let (app, code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+
+        assert_eq!(app.windows.len(), 2, "review opens in its own window");
+        assert_ne!(review_window, code_window, "review window gets the focus");
+        assert!(app.buffer_read_only_for_window(review_window));
+        assert_eq!(
+            app.windows.get(code_window).unwrap().buffer,
+            0,
+            "the code window's own buffer is untouched"
+        );
+        let session = app.review.as_ref().expect("revisão deveria estar aberta");
+        assert_eq!(session.window_id, review_window);
+        assert_eq!(session.origin_window, code_window);
+        assert_eq!(app.modal.state(), ModalState::Review);
+    }
+
+    #[test]
+    fn ctrl_t_v_with_review_already_open_focuses_it_instead_of_splitting_again() {
+        let (mut app, code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        assert_eq!(app.windows.len(), 2);
+
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        app.handle_key(alt_key(KeyCode::Char('j'))); // focus-window-left: the code window
+        assert_eq!(app.active_window, code_window);
+
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('v')));
+
+        assert_eq!(app.windows.len(), 2, "reopening review doesn't split again");
+        assert_eq!(
+            app.active_window, review_window,
+            "focus returns to the existing review window"
+        );
+        assert_eq!(app.review.as_ref().unwrap().window_id, review_window);
+        assert_eq!(app.modal.state(), ModalState::Review);
+    }
+
+    #[test]
+    fn review_actions_only_run_with_the_review_window_active() {
+        let (mut app, code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        assert_eq!(app.modal.state(), ModalState::Review);
+        move_cursor_to_hunk(&mut app, 0); // review window is still active here.
+
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        app.handle_key(alt_key(KeyCode::Char('j'))); // focus-window-left: the code window
+        assert_eq!(app.active_window, code_window);
+        assert_eq!(
+            app.modal.state(),
+            ModalState::Visual,
+            "leaving the review window switches the modal state back to Visual"
+        );
+
+        // RET, now in Visual, isn't review-accept — the hunk under
+        // the review window's own cursor stays unmarked.
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.review.as_ref().unwrap().hunks[0].decision,
+            None,
+            "accept shouldn't run while the code window is active"
+        );
+
+        app.handle_key(alt_key(KeyCode::Char(';'))); // focus-window-right: back to review
+        assert_eq!(app.active_window, review_window);
+        assert_eq!(
+            app.modal.state(),
+            ModalState::Review,
+            "entering the review window switches the modal state back to Review"
+        );
+
+        app.handle_key(key(KeyCode::Enter)); // now it runs
+        assert_eq!(
+            app.review.as_ref().unwrap().hunks[0].decision,
+            Some(nas_history::ReviewDecision::Accepted)
+        );
+    }
+
+    #[test]
+    fn switch_buffer_and_open_file_from_the_code_window_leave_review_running() {
+        let (mut app, code_window, _path, project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        let review_buffer = app.review.as_ref().unwrap().buffer_index;
+
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        app.handle_key(alt_key(KeyCode::Char('j'))); // focus-window-left: the code window
+        assert_eq!(app.active_window, code_window);
+
+        let other_path = project_dir.path().join("b.txt");
+        fs::write(&other_path, "b\n").unwrap();
+        app.handle_key(ctrl_key(KeyCode::Char('o'))); // open-file, on the active (code) window
+        type_str(&mut app, other_path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(
+            app.review.is_some(),
+            "Ctrl+o from the code window shouldn't end review"
+        );
+        assert_eq!(
+            app.windows.get(review_window).unwrap().buffer,
+            review_buffer,
+            "the review window is untouched"
+        );
+        assert_eq!(
+            buffer_name(app.document_for_window(code_window)),
+            other_path.to_string_lossy(),
+            "the code window switched to the new file"
+        );
+    }
+
+    #[test]
+    fn ctrl_o_from_the_review_window_ends_the_session() {
+        let (mut app, code_window, _path, project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+
+        let other_path = project_dir.path().join("b.txt");
+        fs::write(&other_path, "b\n").unwrap();
+        app.handle_key(ctrl_key(KeyCode::Char('o'))); // open-file, review window active
+        type_str(&mut app, other_path.to_str().unwrap());
+        app.handle_key(key(KeyCode::Enter));
+
+        assert!(
+            app.review.is_none(),
+            "Ctrl+o from the review window itself ends the session"
+        );
+        assert_eq!(
+            buffer_name(app.document_for_window(review_window)),
+            other_path.to_string_lossy(),
+            "that same window now shows the newly opened file"
+        );
+        assert_eq!(app.windows.len(), 2, "the code window is still there");
+        assert!(app.windows.get(code_window).is_some());
+        assert_eq!(app.modal.state(), ModalState::Visual);
+    }
+
+    #[test]
+    fn close_window_on_the_review_window_ends_the_session() {
+        let (mut app, code_window, _path, _project_dir, _state_home) = app_with_review_open();
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('f'))); // close-window: the review window itself
+
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.active_window, code_window);
+        assert!(
+            app.review.is_none(),
+            "closing the review window ends the session"
+        );
+        assert_eq!(app.modal.state(), ModalState::Visual);
+    }
+
+    #[test]
+    fn only_window_from_the_code_window_ends_an_open_review_session() {
+        let (mut app, code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        assert_eq!(app.windows.len(), 2);
+
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        app.handle_key(alt_key(KeyCode::Char('j'))); // focus-window-left: the code window
+        assert_eq!(app.active_window, code_window);
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('s'))); // only-window, from the code window
+
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.active_window, code_window);
+        assert!(
+            app.review.is_none(),
+            "only-window from the code window ends the review it just closed"
+        );
+        assert_eq!(app.modal.state(), ModalState::Visual);
+    }
+
+    #[test]
+    fn only_window_from_the_review_window_itself_keeps_the_session_open() {
+        let (mut app, _code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('s'))); // only-window, from the review window itself
+
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.active_window, review_window);
+        assert!(
+            app.review.is_some(),
+            "keeping the review window as the sole window doesn't end the session"
+        );
+        assert_eq!(app.modal.state(), ModalState::Review);
+    }
+
+    #[test]
+    fn esc_from_a_solo_review_window_falls_back_to_the_most_recent_buffer() {
+        let (mut app, _code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('s'))); // only-window: review stays, alone
+        assert_eq!(app.windows.len(), 1);
+
+        app.handle_key(key(KeyCode::Esc));
+
+        assert!(
+            app.review.is_none(),
+            "Esc ends the session even with no sibling window to return to"
+        );
+        assert_eq!(
+            app.windows.len(),
+            1,
+            "the last window can't be closed — it stays, pointed at the fallback buffer"
+        );
+        assert_eq!(app.active_window, review_window);
+        assert_eq!(
+            app.windows.get(review_window).unwrap().buffer,
+            0,
+            "falls back to the most recently opened remaining buffer, same as Ctrl+k"
+        );
+        assert_eq!(app.modal.state(), ModalState::Visual);
+    }
+
+    #[test]
+    fn ctrl_w_split_refuses_to_split_the_review_window() {
+        let (mut app, _code_window, _path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        assert_eq!(app.windows.len(), 2);
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char(';'))); // split-right: refused
+        assert_eq!(
+            app.windows.len(),
+            2,
+            "splitting the review window is refused"
+        );
+        assert_eq!(app.active_window, review_window);
+        assert!(app.status_message.is_some());
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('k'))); // split-below: also refused
+        assert_eq!(app.windows.len(), 2);
+    }
+
+    #[test]
+    fn g_h_sends_the_hunk_to_the_origin_window_when_it_still_exists() {
+        let (mut app, code_window, path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        move_cursor_to_hunk(&mut app, 0);
+
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('h')));
+
+        assert!(app.review.is_some(), "g h keeps the review open");
+        assert_eq!(
+            app.active_window, review_window,
+            "focus stays on the review window"
+        );
+        assert_eq!(
+            buffer_name(app.document_for_window(code_window)),
+            path.to_string_lossy(),
+            "the origin window now shows the hunk's file"
+        );
+    }
+
+    #[test]
+    fn g_h_falls_back_to_the_trees_sibling_when_the_origin_window_is_gone() {
+        let (mut app, code_window, path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        move_cursor_to_hunk(&mut app, 0); // review window is still active here.
+
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        app.handle_key(alt_key(KeyCode::Char('j'))); // focus-window-left: the origin window
+        assert_eq!(app.active_window, code_window);
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('k'))); // split-below: a second code-side window
+        let other_code_window = app.active_window;
+        assert_ne!(other_code_window, code_window);
+
+        app.handle_key(alt_key(KeyCode::Char('l'))); // focus-window-up: back to the origin window
+        assert_eq!(app.active_window, code_window);
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('f'))); // close-window: the origin window is gone
+        assert!(app.windows.get(code_window).is_none());
+
+        // `g h` is global (docs/keys.md §5.5) — it doesn't need the
+        // review window to be active to run.
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('h')));
+
+        assert!(app.review.is_some());
+        assert_eq!(app.review.as_ref().unwrap().window_id, review_window);
+        assert_eq!(
+            buffer_name(app.document_for_window(other_code_window)),
+            path.to_string_lossy(),
+            "falls back to the tree sibling of the review window"
+        );
+    }
+
+    #[test]
+    fn g_h_creates_a_new_split_when_review_has_no_sibling_window() {
+        let (mut app, _code_window, path, _project_dir, _state_home) = app_with_review_open();
+        let review_window = app.active_window;
+        move_cursor_to_hunk(&mut app, 0);
+
+        app.handle_key(ctrl_key(KeyCode::Char('w')));
+        app.handle_key(key(KeyCode::Char('s'))); // only-window, from review itself
+        assert_eq!(app.windows.len(), 1);
+        assert!(app.review.is_some());
+
+        app.handle_key(key(KeyCode::Char('g')));
+        app.handle_key(key(KeyCode::Char('h')));
+
+        assert_eq!(app.windows.len(), 2, "g h creates a new split for the file");
+        assert!(app.review.is_some());
+        assert_eq!(app.active_window, review_window, "review keeps the focus");
+        let new_window = app
+            .layout
+            .sibling(review_window)
+            .expect("a sibling now exists");
+        assert_eq!(
+            buffer_name(app.document_for_window(new_window)),
+            path.to_string_lossy()
+        );
+    }
+
+    /// Dogfood da revisão, achado 2 (docs/decisions/0015-windows.md
+    /// §5, PR 2): o mesmo cenário de
+    /// `revisao_viva_remonta_quando_o_journal_muda_por_fora`, mas com
+    /// o foco já tendo se afastado da janela de revisão quando a
+    /// remontagem acontece — ela precisa preservar o cursor *daquela
+    /// janela*, não da janela ativa (que nem é a de revisão), e não
+    /// pode roubar o foco de volta.
+    #[test]
+    fn live_review_update_preserves_the_review_windows_cursor_while_unfocused() {
+        let project_dir = tempfile::tempdir().expect("diretório temporário");
+        let state_home = tempfile::tempdir().expect("diretório temporário");
+
+        let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
+        let history_dir = attached_full_history(&mut app, project_dir.path(), state_home.path());
+        let code_window = app.active_window;
+
+        ai_checkpoint_and_disk(
+            &history_dir,
+            project_dir.path(),
+            "a.txt",
+            "linha original\n",
+            "linha editada pela ia\n",
+            "sessao-1",
+            100,
+        );
+
+        app.handle_key(ctrl_key(KeyCode::Char('t')));
+        app.handle_key(key(KeyCode::Char('v')));
+        let review_window = app.active_window;
+        assert_ne!(review_window, code_window);
+        let hash_a = app.review.as_ref().unwrap().hunks[0].hash.clone();
+        move_cursor_to_hunk(&mut app, 0);
+
+        app.set_last_window_area(ratatui::layout::Rect::new(0, 0, 80, 24));
+        app.handle_key(alt_key(KeyCode::Char('j'))); // focus-window-left: the code window
+        assert_eq!(app.active_window, code_window);
+        assert_eq!(app.modal.state(), ModalState::Visual);
+
+        // A second agent session edits a second file — another
+        // process, another `Journal`, the same `journal.jsonl`.
+        let path_b = project_dir.path().join("b.txt");
+        fs::write(&path_b, "novo arquivo da ia\n").unwrap();
+        nas_history::ensure_tracked(&history_dir, &path_b.to_string_lossy(), None)
+            .expect("rastrear b.txt");
+        {
+            let mut hook_journal = Journal::open(&history_dir).expect("abrir journal do hook");
+            hook_journal
+                .record(
+                    200,
+                    Author::Ai {
+                        agent: "claude-code".to_string(),
+                        session: "sessao-2".to_string(),
+                    },
+                    "hook-edit",
+                    path_b.to_string_lossy().into_owned(),
+                    0,
+                    0,
+                    "",
+                    "novo arquivo da ia\n",
+                )
+                .expect("registrar no journal do hook");
+            hook_journal.flush(200).expect("flush do journal do hook");
+        }
+
+        app.check_review_live_update();
+
+        assert_eq!(
+            app.active_window, code_window,
+            "a live update doesn't steal focus"
+        );
+        let session = app
+            .review
+            .as_ref()
+            .expect("revisão deveria continuar aberta");
+        assert_eq!(session.hunks.len(), 2);
+        let idx = app
+            .current_review_hunk()
+            .expect("cursor deveria estar sobre um trecho, mesmo sem foco");
+        assert_eq!(app.review.as_ref().unwrap().hunks[idx].hash, hash_a);
+        assert_eq!(
+            app.windows.get(code_window).unwrap().cursor,
+            nas_editor::Cursor::at_start(),
+            "the code window's own cursor was never touched by the rebuild"
         );
     }
 }
