@@ -1081,6 +1081,19 @@ impl App {
         &self.buffers[self.buffer_index_for(window_id)].highlighter
     }
 
+    /// Whether the buffer `window_id` shows is the synthetic,
+    /// read-only review buffer (docs/decisions/0008-modo-de-revisao.md
+    /// §2) — `ui::draw_content` uses this (not the global
+    /// `app.modal.state() == Review`!) to decide whether to render a
+    /// window's content as a diff. Modal state is global, but which
+    /// *buffer* a window shows is per-window, so the old "modal state
+    /// says Review" check would have wrongly diff-rendered every
+    /// window once more than one could exist at once — see
+    /// docs/decisions/0015-janelas.md §4.
+    pub fn buffer_read_only_for_window(&self, window_id: crate::window::WindowId) -> bool {
+        self.buffers[self.buffer_index_for(window_id)].read_only
+    }
+
     /// Drena as edições pendentes de **todo** buffer, não só o ativo
     /// — chamado uma vez por frame (`ui::draw`, antes de qualquer
     /// coisa ser desenhada). Um buffer que não é o ativo também pode
