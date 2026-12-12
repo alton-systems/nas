@@ -321,13 +321,21 @@ struct ReviewHunk {
 }
 
 /// Uma revisão aberta (`Ctrl+t v`/`Ctrl+t V`) — docs/decisions/0008-modo-de-revisao.md
-/// §1/§5. `buffer_index` é o buffer sintético (sempre o mais recente
-/// a ser criado; removido ao sair — `close_review`).
+/// §1/§5, docs/decisions/0015-windows.md §5 (PR 2). `buffer_index` é
+/// o buffer sintético (sempre o mais recente a ser criado; removido
+/// ao sair — `end_review_session`). `window_id` é a janela que mostra
+/// esse buffer (a revisão só é interativa — aceitar/rejeitar/navegar
+/// — enquanto ela é a janela ativa; `App::sync_modal_for_active_window`
+/// mantém o estado modal em sincronia com o foco). `origin_window` é
+/// a janela que estava ativa quando `Ctrl+t v` abriu esta sessão — o
+/// alvo preferido de `g h` (`App::review_goto`), contanto que ainda
+/// exista.
 struct ReviewSession {
     from_checkpoint: String,
     started_at: u64,
     buffer_index: usize,
-    previous_active: usize,
+    window_id: crate::window::WindowId,
+    origin_window: crate::window::WindowId,
     hunks: Vec<ReviewHunk>,
     total_hunks: usize,
     accepted: usize,
@@ -915,59 +923,101 @@ impl App {
         self.split(crate::window::Axis::Vertical);
     }
 
+    /// Refuses (with a status message) to split the review window —
+    /// docs/decisions/0015-windows.md §5 (PR 2): review is only
+    /// interactive as a single window, so splitting it would leave a
+    /// second window showing the same read-only buffer with no way to
+    /// drive the session from it.
     fn split(&mut self, axis: crate::window::Axis) {
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|session| session.window_id == self.active_window)
+        {
+            self.set_status_message("Não é possível dividir a janela de revisão.".to_string());
+            return;
+        }
         let source = self
             .windows
             .get(self.active_window)
             .expect("active_window always points at an existing window");
-        let (buffer, cursor, scroll, scroll_left) = (
-            source.buffer,
-            source.cursor,
-            source.scroll,
-            source.scroll_left,
-        );
-        let new_window = self.windows.insert(crate::window::Window::new(buffer));
-        let created = self
-            .windows
-            .get_mut(new_window)
-            .expect("just inserted above");
-        created.cursor = cursor;
-        created.scroll = scroll;
-        created.scroll_left = scroll_left;
+        let mut window = crate::window::Window::new(source.buffer);
+        window.cursor = source.cursor;
+        window.scroll = source.scroll;
+        window.scroll_left = source.scroll_left;
+        let new_window = self.split_from(self.active_window, axis, window);
+        self.set_active_window(new_window);
+    }
 
-        self.layout.split(self.active_window, axis, new_window);
-        self.active_window = new_window;
+    /// Inserts `window` as a new leaf and splits `pivot` in the
+    /// layout to make room for it, `axis`-wise — the shared mechanics
+    /// behind `split` (duplicates the active window) and `open_review`/
+    /// `review_goto` (a fresh window for a specific buffer). Doesn't
+    /// touch `active_window` or the modal state; callers that want the
+    /// new window focused call `set_active_window` themselves.
+    fn split_from(
+        &mut self,
+        pivot: crate::window::WindowId,
+        axis: crate::window::Axis,
+        window: crate::window::Window,
+    ) -> crate::window::WindowId {
+        let new_window = self.windows.insert(window);
+        self.layout.split(pivot, axis, new_window);
+        new_window
     }
 
     /// `Ctrl+w f` — closes the active window; the buffer it showed
     /// stays open (docs/decisions/0015-windows.md §3, like Emacs).
     /// Refuses (with a status message) to close the last window.
+    /// Closing the review's own window this way ends the review
+    /// session (ADR 0015 §5, PR 2) — same bookkeeping `Esc` or
+    /// `only_this_window` trigger, just from the window-management
+    /// side instead.
     fn close_window(&mut self) {
         if self.windows.len() <= 1 {
             self.set_status_message("Só há uma janela — nada para fechar.".to_string());
             return;
         }
         let closing = self.active_window;
+        let was_review_window = self
+            .review
+            .as_ref()
+            .is_some_and(|session| session.window_id == closing);
         self.layout.remove(closing);
         self.windows.remove(closing);
-        self.active_window = self
+        let fallback = self
             .layout
             .window_ids()
             .first()
             .copied()
             .expect("at least one window remains after closing a non-last one");
+        self.set_active_window(fallback);
+        if was_review_window {
+            self.end_review_session();
+        }
     }
 
     /// `Ctrl+w s` — keeps only the active window, closing every other
-    /// one; every buffer stays open, shown or not.
+    /// one; every buffer stays open, shown or not. If the review
+    /// window is one of the ones being closed (review is open, but
+    /// some other window is active), this ends the review session —
+    /// same reasoning as `close_window` (docs/decisions/0015-windows.md
+    /// §5, PR 2).
     fn only_this_window(&mut self) {
         let active = self.active_window;
+        let closes_review = self
+            .review
+            .as_ref()
+            .is_some_and(|session| session.window_id != active);
         for id in self.layout.window_ids() {
             if id != active {
                 self.windows.remove(id);
             }
         }
         self.layout = crate::window::WindowTree::leaf(active);
+        if closes_review {
+            self.end_review_session();
+        }
     }
 
     /// `Ctrl+w a`/`Ctrl+w d` — grows/shrinks the active window's share
@@ -995,7 +1045,41 @@ impl App {
             self.layout
                 .focus_in_direction(self.last_window_area, self.active_window, direction)
         {
-            self.active_window = target;
+            self.set_active_window(target);
+        }
+    }
+
+    /// Changes which window is active — every assignment to
+    /// `active_window` goes through this, never a bare field write.
+    /// Review is only interactive as the active window
+    /// (docs/decisions/0015-windows.md §5, PR 2: "modal state follows
+    /// focus"), so moving focus has to keep `self.modal` in step with
+    /// it, the same way `Ctrl+t v`/`Esc` already do explicitly.
+    fn set_active_window(&mut self, window_id: crate::window::WindowId) {
+        self.active_window = window_id;
+        self.sync_modal_for_active_window();
+    }
+
+    /// Puts `self.modal` in the state the active window calls for:
+    /// `Review` while it's the review's own window, `Visual`
+    /// otherwise — switching either way exactly as a real `Esc` or
+    /// `Ctrl+t v` would (`Machine::enter_review`/`exit_review`,
+    /// already idempotent-safe to call redundantly: both reset
+    /// `pending`, but only ever get called here when the state is
+    /// actually about to change). Called by `set_active_window` and by
+    /// `end_review_session` (whose own effect — `self.review` becoming
+    /// `None` — can itself flip which state the active window calls
+    /// for).
+    fn sync_modal_for_active_window(&mut self) {
+        let should_be_review = self
+            .review
+            .as_ref()
+            .is_some_and(|session| session.window_id == self.active_window);
+        let is_review = self.modal.state() == ModalState::Review;
+        if should_be_review && !is_review {
+            self.modal.enter_review();
+        } else if !should_be_review && is_review {
+            self.modal.exit_review();
         }
     }
 
@@ -1037,6 +1121,21 @@ impl App {
     /// in one place.
     pub(crate) fn document_and_cursor_mut(&mut self) -> (&mut Document, &mut nas_editor::Cursor) {
         let (document, window) = self.document_and_window_mut();
+        (document, &mut window.cursor)
+    }
+
+    /// `document_and_cursor_mut`, for an arbitrary window — used by
+    /// the review-hunk navigation (`review_move_hunk`/`review_move_file`),
+    /// which always acts on the review's own window
+    /// (`ReviewSession::window_id`), never the active one — the active
+    /// window and the review window can differ now that focus can
+    /// move away from the review (docs/decisions/0015-windows.md §5,
+    /// PR 2).
+    fn document_and_cursor_mut_for(
+        &mut self,
+        window_id: crate::window::WindowId,
+    ) -> (&mut Document, &mut nas_editor::Cursor) {
+        let (document, window) = self.document_and_window_mut_for(window_id);
         (document, &mut window.cursor)
     }
 
@@ -1464,20 +1563,25 @@ impl App {
     /// repetição da mesma tecla); os demais limpam qualquer
     /// mensagem/confirmação pendente antes de agir.
     fn dispatch_system_action(&mut self, action: SystemAction) {
-        // Trocar de buffer, abrir outro arquivo, fechar o buffer atual
-        // ou sair enquanto a revisão está aberta termina a sessão de
-        // revisão primeiro (registra o fim, remove o buffer sintético)
-        // — docs/decisions/0008-modo-de-revisao.md §5: "Ctrl+b"/"Ctrl+k"/
+        // `Ctrl+b`/`Ctrl+o`/`Ctrl+k` now act on the active window only
+        // (docs/decisions/0015-windows.md §5, PR 2) — they only end an
+        // open review session when the active window *is* the
+        // review's own window (switching/closing/opening a file in
+        // the *code* window beside it leaves review running
+        // untouched). `Ctrl+q` always ends it regardless of focus —
+        // the whole app is going away, not just one window.
+        // docs/decisions/0008-modo-de-revisao.md §5: "Ctrl+b"/"Ctrl+k"/
         // "Ctrl+q" continuam funcionando normalmente, mas a revisão não
         // fica um buffer órfão na lista depois.
-        if self.review.is_some()
+        let ends_review_from_active_window = self
+            .review
+            .as_ref()
+            .is_some_and(|session| session.window_id == self.active_window)
             && matches!(
                 action,
-                SystemAction::SwitchBuffer
-                    | SystemAction::OpenFile
-                    | SystemAction::CloseBuffer
-                    | SystemAction::Quit
-            )
+                SystemAction::SwitchBuffer | SystemAction::OpenFile | SystemAction::CloseBuffer
+            );
+        if ends_review_from_active_window || (self.review.is_some() && action == SystemAction::Quit)
         {
             self.close_review();
         }
@@ -2772,13 +2876,28 @@ impl App {
             self.set_status_message("Nenhum arquivo informado.".to_string());
             return;
         }
+        match self.resolve_or_open_buffer(path) {
+            Ok(index) => {
+                self.set_active_buffer_index(index);
+                self.check_external_change_active();
+            }
+            Err(err) => self.set_status_message(err),
+        }
+    }
+
+    /// O índice do buffer de `path` — o já aberto com esse caminho (ou
+    /// chave canônica equivalente), se houver, senão um novo, lido do
+    /// disco. Não decide qual janela mostra o resultado (nem toca em
+    /// nenhuma) — `open_file` (janela ativa) e `review_goto` (janela
+    /// irmã, docs/decisions/0015-windows.md §5, PR 2) decidem isso
+    /// cada um à sua maneira. Assume `path` não vazio (quem chama com
+    /// entrada do usuário, como `open_file`, já checou).
+    fn resolve_or_open_buffer(&mut self, path: &str) -> Result<usize, String> {
         let resolved = expand_path(path);
 
         if let Some(index) = self.find_buffer_by_path(&resolved) {
-            self.set_active_buffer_index(index);
-            self.check_external_change_active();
             self.bump_recent_file(&resolved);
-            return;
+            return Ok(index);
         }
 
         // Caminho exato não bateu com nenhum buffer — mas pode ainda
@@ -2790,24 +2909,19 @@ impl App {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| resolved.display().to_string());
         if let Some(index) = self.find_buffer_by_key(&key) {
-            self.set_active_buffer_index(index);
-            self.check_external_change_active();
             self.bump_recent_file(&resolved);
-            return;
+            return Ok(index);
         }
 
         match Document::open(&resolved) {
             Ok(document) => {
                 self.buffers.push(Buffer::new(document));
-                self.set_active_buffer_index(self.buffers.len() - 1);
+                let index = self.buffers.len() - 1;
                 self.bump_recent_file(&resolved);
+                Ok(index)
             }
-            Err(OpenError::NotUtf8) => {
-                self.set_status_message(format!("'{path}' não é UTF-8 válido."));
-            }
-            Err(err) => {
-                self.set_status_message(format!("Erro ao abrir '{path}': {err}"));
-            }
+            Err(OpenError::NotUtf8) => Err(format!("'{path}' não é UTF-8 válido.")),
+            Err(err) => Err(format!("Erro ao abrir '{path}': {err}")),
         }
     }
 
@@ -3556,9 +3670,37 @@ impl App {
             .map(|c| c.id.clone())
     }
 
-    /// `Ctrl+t v`: abre a revisão direto, no checkpoint padrão — sem
-    /// lista. `checkpoint_override` (`Some`, de `Ctrl+t V`) troca o
-    /// "antes" por outro checkpoint escolhido.
+    /// The hunks, synthetic-buffer text and accept/reject counts for
+    /// reviewing `checkpoint` — shared by `open_review` (building a
+    /// review session from scratch, or loading a different checkpoint
+    /// into an already-open one) and `rebuild_review_inner` (recomputing
+    /// the same session's checkpoint after an edit/accept/reject).
+    fn compute_review_contents(
+        &self,
+        checkpoint: &CheckpointManifest,
+        history_dir: &Path,
+    ) -> (Vec<ReviewHunk>, String, usize, usize, usize) {
+        let mut hunks = self.gather_review_hunks(checkpoint, history_dir);
+        let text = render_review_buffer(&mut hunks);
+        let total_hunks = hunks.len();
+        let accepted = hunks
+            .iter()
+            .filter(|h| h.decision == Some(nas_history::ReviewDecision::Accepted))
+            .count();
+        let rejected = hunks
+            .iter()
+            .filter(|h| h.decision == Some(nas_history::ReviewDecision::Rejected))
+            .count();
+        (hunks, text, total_hunks, accepted, rejected)
+    }
+
+    /// `Ctrl+t v`: abre a revisão numa janela nova, ao lado da janela
+    /// ativa (docs/decisions/0015-windows.md §5, PR 2) — no checkpoint
+    /// padrão, sem lista. `checkpoint_override` (`Some`, de
+    /// `Ctrl+t V`) troca o "antes" por outro checkpoint escolhido. Se
+    /// já há uma revisão aberta, não cria uma segunda janela/buffer:
+    /// carrega o checkpoint (o mesmo, ou outro escolhido via
+    /// `Ctrl+t V`) na janela já existente e só dá foco a ela.
     fn open_review(&mut self, checkpoint_override: Option<String>) {
         let Some(history_dir) = self.history_dir() else {
             self.set_status_message("Histórico não disponível.".to_string());
@@ -3580,17 +3722,32 @@ impl App {
             return;
         };
 
-        let mut hunks = self.gather_review_hunks(checkpoint, &history_dir);
-        let text = render_review_buffer(&mut hunks);
-        let total_hunks = hunks.len();
-        let accepted = hunks
-            .iter()
-            .filter(|h| h.decision == Some(nas_history::ReviewDecision::Accepted))
-            .count();
-        let rejected = hunks
-            .iter()
-            .filter(|h| h.decision == Some(nas_history::ReviewDecision::Rejected))
-            .count();
+        let (hunks, text, total_hunks, accepted, rejected) =
+            self.compute_review_contents(checkpoint, &history_dir);
+
+        if let Some(session) = &mut self.review {
+            session.from_checkpoint = checkpoint_id;
+            session.hunks = hunks;
+            session.total_hunks = total_hunks;
+            session.accepted = accepted;
+            session.rejected = rejected;
+            session.journal_stat = journal_stat(&history_dir);
+            let buffer_index = session.buffer_index;
+            let window_id = session.window_id;
+            let mut scratch = nas_editor::Cursor::at_start();
+            self.buffers[buffer_index]
+                .document
+                .replace_all(&mut scratch, &text);
+            self.clamp_windows_on_buffer(buffer_index);
+            if let Some(window) = self.windows.get_mut(window_id) {
+                self.buffers[buffer_index]
+                    .document
+                    .set_cursor(&mut window.cursor, 0);
+            }
+            self.set_active_window(window_id);
+            self.status_message = None;
+            return;
+        }
 
         let mut document = Document::empty();
         let mut scratch = nas_editor::Cursor::at_start();
@@ -3598,22 +3755,28 @@ impl App {
         document.set_cursor(&mut scratch, 0);
         self.buffers.push(Buffer::new_read_only(document));
         let buffer_index = self.buffers.len() - 1;
-        let previous_active = self.active_buffer_index();
-        self.set_active_buffer_index(buffer_index);
+
+        let origin_window = self.active_window;
+        let window_id = self.split_from(
+            origin_window,
+            crate::window::Axis::Horizontal,
+            crate::window::Window::new(buffer_index),
+        );
 
         let journal_stat = journal_stat(&history_dir);
         self.review = Some(ReviewSession {
             from_checkpoint: checkpoint_id,
             started_at: nas_history::now_unix(),
             buffer_index,
-            previous_active,
+            window_id,
+            origin_window,
             hunks,
             total_hunks,
             accepted,
             rejected,
             journal_stat,
         });
-        self.modal.enter_review();
+        self.set_active_window(window_id);
         self.status_message = None;
     }
 
@@ -3874,17 +4037,8 @@ impl App {
         let Some(checkpoint) = checkpoints.iter().find(|c| c.id == checkpoint_id) else {
             return;
         };
-        let mut hunks = self.gather_review_hunks(checkpoint, &history_dir);
-        let text = render_review_buffer(&mut hunks);
-        let total_hunks = hunks.len();
-        let accepted = hunks
-            .iter()
-            .filter(|h| h.decision == Some(nas_history::ReviewDecision::Accepted))
-            .count();
-        let rejected = hunks
-            .iter()
-            .filter(|h| h.decision == Some(nas_history::ReviewDecision::Rejected))
-            .count();
+        let (hunks, text, total_hunks, accepted, rejected) =
+            self.compute_review_contents(checkpoint, &history_dir);
 
         let Some(session) = &mut self.review else {
             return;
@@ -3895,6 +4049,7 @@ impl App {
         session.rejected = rejected;
         session.journal_stat = journal_stat(&history_dir);
         let buffer_index = session.buffer_index;
+        let window_id = session.window_id;
 
         let restore_idx = preserve_cursor
             .then(|| {
@@ -3907,8 +4062,8 @@ impl App {
             .map(|idx| idx.min(session.hunks.len() - 1));
         let header_line = restore_idx.map(|idx| session.hunks[idx].header_line);
         // `session` isn't read again below — the rest only needs
-        // `buffer_index`/`header_line`, already copied out, so
-        // `self.buffers`/`self.windows` (disjoint fields from
+        // `buffer_index`/`window_id`/`header_line`, already copied
+        // out, so `self.buffers`/`self.windows` (disjoint fields from
         // `self.review`) can be reached directly.
 
         // The buffer's own cursor result doesn't matter here — it's
@@ -3920,13 +4075,18 @@ impl App {
         self.buffers[buffer_index]
             .document
             .replace_all(&mut scratch, &text);
+        // Any *other* window also showing the review buffer (e.g. one
+        // left over from an edge case, not the normal flow) stays
+        // within the rebuilt document's bounds; the review window's
+        // own cursor is set explicitly right below, overriding
+        // whatever this clamp gave it.
+        self.clamp_windows_on_buffer(buffer_index);
 
         let offset = match header_line {
             Some(line) => self.buffers[buffer_index].document.line_start_offset(line),
             None => 0,
         };
-        let active_window = self.active_window;
-        if let Some(window) = self.windows.get_mut(active_window) {
+        if let Some(window) = self.windows.get_mut(window_id) {
             self.buffers[buffer_index]
                 .document
                 .set_cursor(&mut window.cursor, offset);
@@ -3972,10 +4132,17 @@ impl App {
         }
     }
 
-    /// O trecho sob o cursor na revisão, se houver um.
+    /// O trecho sob o cursor na revisão, se houver um — sempre a
+    /// partir do cursor da própria janela de revisão
+    /// (`ReviewSession::window_id`), nunca da janela ativa: as duas
+    /// podem diferir agora que o foco pode se afastar da revisão
+    /// (docs/decisions/0015-windows.md §5, PR 2).
     fn current_review_hunk(&self) -> Option<usize> {
         let session = self.review.as_ref()?;
-        let cursor_line = self.document().cursor_position(self.cursor()).line;
+        let cursor_line = self
+            .document_for_window(session.window_id)
+            .cursor_position(self.cursor_for_window(session.window_id))
+            .line;
         session
             .hunks
             .iter()
@@ -4187,12 +4354,19 @@ impl App {
         self.set_status_message(review_reject_message(already_open).to_string());
     }
 
-    /// `g h`, dentro da revisão: abre o arquivo real na linha do
-    /// trecho sob o cursor e sai da revisão. Sem trecho atual (ou
-    /// fora da revisão, `self.review` é `None`), não tem efeito. Um
-    /// trecho "arquivo removido" não tem arquivo nenhum pra abrir —
-    /// avisa em vez de abrir um buffer vazio numa "linha" que não
-    /// existe (ADR 0008, revisão do PR).
+    /// `g h`, dentro da revisão: manda o trecho sob o cursor pra
+    /// janela irmã (docs/decisions/0015-windows.md §5, PR 2) — a
+    /// revisão continua aberta e com o foco, só a janela irmã muda de
+    /// arquivo/linha. A janela-alvo é, em ordem de preferência: a
+    /// janela que estava ativa quando `Ctrl+t v` abriu esta sessão
+    /// (`ReviewSession::origin_window`), se ainda existir; senão a
+    /// irmã da própria janela de revisão na árvore de layout
+    /// (`WindowTree::sibling`); sem nenhuma das duas (ex.: a revisão
+    /// ficou sendo a única janela via `Ctrl+w s`), cria uma nova
+    /// divisão pra mostrar o arquivo. Sem trecho atual, não tem
+    /// efeito. Um trecho "arquivo removido" não tem arquivo nenhum pra
+    /// abrir — avisa em vez de abrir um buffer vazio numa "linha" que
+    /// não existe (ADR 0008, revisão do PR).
     fn review_goto(&mut self) {
         let Some(idx) = self.current_review_hunk() else {
             self.set_status_message("Nenhum trecho sob o cursor.".to_string());
@@ -4209,9 +4383,32 @@ impl App {
         }
         let file = session.hunks[idx].file.clone();
         let line = session.hunks[idx].after_start_line;
-        self.close_review();
-        self.open_file(&file);
-        let (doc, cursor) = self.document_and_cursor_mut();
+        let review_window = session.window_id;
+        let origin_window = session.origin_window;
+
+        let buffer_index = match self.resolve_or_open_buffer(&file) {
+            Ok(index) => index,
+            Err(err) => {
+                self.set_status_message(err);
+                return;
+            }
+        };
+
+        let target = if self.windows.get(origin_window).is_some() {
+            self.set_window_buffer(origin_window, buffer_index);
+            origin_window
+        } else if let Some(sibling) = self.layout.sibling(review_window) {
+            self.set_window_buffer(sibling, buffer_index);
+            sibling
+        } else {
+            self.split_from(
+                review_window,
+                crate::window::Axis::Horizontal,
+                crate::window::Window::new(buffer_index),
+            )
+        };
+
+        let (doc, cursor) = self.document_and_cursor_mut_for(target);
         doc.goto_line(cursor, line);
     }
 
@@ -4233,15 +4430,20 @@ impl App {
         starts
     }
 
-    /// O trecho mais próximo, na posição atual do cursor (o último
-    /// cujo cabeçalho vem antes ou no cursor) — ponto de partida pra
-    /// `h`/`H` navegarem por delta.
+    /// O trecho mais próximo, na posição atual do cursor da própria
+    /// janela de revisão (`ReviewSession::window_id`, não a janela
+    /// ativa — mesma razão de `current_review_hunk`: o último cujo
+    /// cabeçalho vem antes ou no cursor) — ponto de partida pra `h`/`H`
+    /// navegarem por delta.
     fn current_review_hunk_overall(&self) -> Option<usize> {
         let session = self.review.as_ref()?;
         if session.hunks.is_empty() {
             return None;
         }
-        let cursor_line = self.document().cursor_position(self.cursor()).line;
+        let cursor_line = self
+            .document_for_window(session.window_id)
+            .cursor_position(self.cursor_for_window(session.window_id))
+            .line;
         let mut best = 0;
         for (i, hunk) in session.hunks.iter().enumerate() {
             if hunk.header_line <= cursor_line {
@@ -4251,9 +4453,11 @@ impl App {
         Some(best)
     }
 
-    /// `h k`/`h l`: próximo/anterior trecho, dando a volta nas pontas.
+    /// `h k`/`h l`: próximo/anterior trecho, dando a volta nas pontas
+    /// — sempre na janela de revisão (como `current_review_hunk_overall`).
     fn review_move_hunk(&mut self, delta: isize) {
-        let Some(len) = self.review.as_ref().map(|s| s.hunks.len()) else {
+        let Some((len, window_id)) = self.review.as_ref().map(|s| (s.hunks.len(), s.window_id))
+        else {
             return;
         };
         if len == 0 {
@@ -4262,14 +4466,17 @@ impl App {
         let current = self.current_review_hunk_overall().unwrap_or(0) as isize;
         let target = (current + delta).rem_euclid(len as isize) as usize;
         let line = self.review.as_ref().unwrap().hunks[target].header_line;
-        let offset = self.document().line_start_offset(line);
-        let (doc, cursor) = self.document_and_cursor_mut();
+        let offset = self.document_for_window(window_id).line_start_offset(line);
+        let (doc, cursor) = self.document_and_cursor_mut_for(window_id);
         doc.set_cursor(cursor, offset);
     }
 
     /// `H k`/`H l`: próximo/anterior arquivo, dando a volta nas
-    /// pontas.
+    /// pontas — sempre na janela de revisão.
     fn review_move_file(&mut self, delta: isize) {
+        let Some(window_id) = self.review.as_ref().map(|s| s.window_id) else {
+            return;
+        };
         let starts = self.review_file_start_indices();
         if starts.is_empty() {
             return;
@@ -4283,26 +4490,32 @@ impl App {
             (current_group as isize + delta).rem_euclid(starts.len() as isize) as usize;
         let target_hunk = starts[target_group];
         let line = self.review.as_ref().unwrap().hunks[target_hunk].header_line;
-        let offset = self.document().line_start_offset(line);
-        let (doc, cursor) = self.document_and_cursor_mut();
+        let offset = self.document_for_window(window_id).line_start_offset(line);
+        let (doc, cursor) = self.document_and_cursor_mut_for(window_id);
         doc.set_cursor(cursor, offset);
     }
 
-    /// Sai da revisão: registra o fim da sessão (`reviews_log.jsonl`,
-    /// ADR 0008 §5) e remove o buffer sintético — sem efeito se não
-    /// houver revisão aberta (seguro de chamar de vários lugares:
-    /// `Esc`, trocar/fechar buffer, sair do nas).
-    fn close_review(&mut self) {
+    /// Termina a sessão de revisão: registra o fim
+    /// (`reviews_log.jsonl`, ADR 0008 §5) e remove o buffer sintético
+    /// — qualquer janela que ainda apontasse pra ele (normalmente só a
+    /// própria janela de revisão, mas também qualquer outra, no caso
+    /// raro de ela ter sido dividida) cai pro buffer mais
+    /// recentemente aberto, o mesmo fallback que `close_buffer` usa
+    /// (docs/decisions/0015-windows.md §5, PR 2, item 4). Sem efeito
+    /// se não houver revisão aberta. Só a contabilidade — não toca na
+    /// árvore de janelas nem no `active_window`; quem chama
+    /// (`close_review`, `close_window`, `only_this_window`) decide o
+    /// que fazer com a janela de revisão, cada um à sua maneira.
+    fn end_review_session(&mut self) {
         let Some(session) = self.review.take() else {
             return;
         };
-        // `Esc` dentro da revisão já chega aqui com o estado modal de
-        // volta pro Visual (a própria `Machine` troca antes de
-        // devolver `Action::ReviewExit`) — mas fechar a sessão por
-        // outro caminho (trocar/fechar buffer, sair do nas) chama
-        // isto direto, fora de qualquer tecla, então precisa forçar a
-        // troca aqui também. Chamar duas vezes (Esc + aqui) é inócuo.
-        self.modal.exit_review();
+        // O estado modal pode já estar em `Visual` (ex.: a janela de
+        // revisão não era a ativa quando a sessão terminou) —
+        // `sync_modal_for_active_window` só troca se precisar,
+        // evitando apagar um prefixo/verbo pendente de quem estiver
+        // digitando na janela ativa de verdade.
+        self.sync_modal_for_active_window();
         if let Some(history_dir) = self.history_dir() {
             let entry = nas_history::ReviewLogEntry {
                 started_at: session.started_at,
@@ -4316,25 +4529,53 @@ impl App {
         }
         if session.buffer_index < self.buffers.len() {
             self.buffers.remove(session.buffer_index);
+            if self.buffers.is_empty() {
+                self.buffers.push(Buffer::new(Document::empty()));
+            }
             // Same index-shift reasoning as `close_buffer` — removing
             // a buffer shifts every later index down by one.
-            // `session.previous_active` was always captured *before*
-            // the review buffer was pushed (`open_review` pushes it
-            // last), so it's always less than `session.buffer_index`
-            // and never needs shifting itself.
-            let fallback = self.buffers.len().saturating_sub(1);
+            let fallback = self.buffers.len() - 1;
+            let fallback_view = {
+                let b = &self.buffers[fallback];
+                (b.last_cursor, b.last_scroll, b.last_scroll_left)
+            };
             for (_, window) in self.windows.iter_mut() {
                 if window.buffer == session.buffer_index {
                     window.buffer = fallback;
+                    (window.cursor, window.scroll, window.scroll_left) = fallback_view;
                 } else if window.buffer > session.buffer_index {
                     window.buffer -= 1;
                 }
             }
         }
-        let target = session
-            .previous_active
-            .min(self.buffers.len().saturating_sub(1));
-        self.set_active_buffer_index(target);
+    }
+
+    /// `Esc` dentro da revisão, ou saindo dela via `Ctrl+b`/`Ctrl+o`/
+    /// `Ctrl+k`/`Ctrl+q` com a janela de revisão ativa
+    /// (`dispatch_system_action`): termina a sessão
+    /// (`end_review_session`) e também fecha a divisão — remove a
+    /// própria janela de revisão da árvore, a menos que seja a única
+    /// janela restante (nesse caso o fallback do `end_review_session`
+    /// já apontou ela pra outro buffer, igual o `Ctrl+k` faria —
+    /// não resta nada mais a fazer).
+    fn close_review(&mut self) {
+        let Some(window_id) = self.review.as_ref().map(|s| s.window_id) else {
+            return;
+        };
+        self.end_review_session();
+        if self.windows.len() > 1 {
+            self.layout.remove(window_id);
+            self.windows.remove(window_id);
+            if self.active_window == window_id {
+                let fallback = self
+                    .layout
+                    .window_ids()
+                    .first()
+                    .copied()
+                    .expect("at least one window remains after closing a non-last one");
+                self.set_active_window(fallback);
+            }
+        }
     }
 
     /// `Ctrl+t m`: histórico de mensagens da echo area, num `Overlay`
@@ -7879,15 +8120,17 @@ mod tests {
             .position(|h| h.file == path_b.to_string_lossy())
             .expect("trecho de b.txt deveria existir de novo");
 
-        // 6. "g h" abre o arquivo na linha do trecho.
+        // 6. "g h" manda o trecho pra janela irmã, sem sair da revisão
+        //    (docs/decisions/0015-windows.md §5, PR 2).
         move_cursor_to_hunk(&mut app, hunk_b_idx);
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('h')));
-        assert!(app.review.is_none(), "g h deveria ter saído da revisão");
+        assert!(app.review.is_some(), "g h não deveria encerrar a revisão");
+        let origin_window = app.review.as_ref().unwrap().origin_window;
         assert_eq!(
-            buffer_name(app.document()),
+            buffer_name(app.document_for_window(origin_window)),
             path_b.to_string_lossy(),
-            "deveria ter aberto b.txt"
+            "a janela irmã deveria ter aberto b.txt"
         );
 
         // 7. Reabrir a revisão mostra o que já foi revisado — a.txt
