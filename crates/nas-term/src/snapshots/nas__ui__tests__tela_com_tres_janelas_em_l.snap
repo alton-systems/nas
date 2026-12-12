@@ -1,0 +1,11 @@
+---
+source: crates/nas-term/src/ui.rs
+assertion_line: 2126
+expression: rendered
+---
+1              │1             
+               │              
+               │…em nome]  1:1
+               │1             
+               │              
+[sem nome]  1:1│…em nome]  1:1
