@@ -60,52 +60,101 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let echo_lines = echo_area_lines(app, root.width as usize);
     let echo_height = (echo_lines.len() as u16).max(1);
 
-    let rows = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(echo_height),
-    ])
-    .split(root);
-    let text_area = rows[0];
-    let status_area = rows[1];
-    let echo_area = rows[2];
+    // The old single root split was [text_area, status_area,
+    // echo_area]; it generalizes to [windows_area, echo_area] — the
+    // echo area stays global, one, at the very bottom (docs/
+    // decisions/0015-janelas.md §4); everything above it is now a
+    // tree of windows, each drawing its own status line at the
+    // bottom of its own area (what used to be the single global
+    // status_area).
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(echo_height)]).split(root);
+    let windows_area = rows[0];
+    let echo_area = rows[1];
 
-    // ADR 0007-configuracao-em-camadas.md, Parte 2: `line_numbers`
-    // desliga a régua — largura zero, todo o resto do layout segue
-    // igual, só sem a coluna.
-    let gutter_width = if app.config().line_numbers {
-        number_width(app.document().len_lines().max(1)) + 1
-    } else {
-        0
-    };
-    let cols = Layout::horizontal([Constraint::Length(gutter_width as u16), Constraint::Min(1)])
-        .split(text_area);
-    let gutter_area = cols[0];
-    let content_area = cols[1];
+    app.set_last_window_area(windows_area);
 
-    app.ensure_cursor_visible(content_area.width as usize, content_area.height as usize);
-
-    // Uma lista só de linhas visuais, base de régua/conteúdo/cursor —
-    // os três têm que concordar sobre onde cada linha lógica cai na
-    // tela, nunca quebrar a mesma linha duas vezes com resultado
-    // diferente no mesmo frame (docs/decisions/0011-quebra-de-linha.md).
-    let visual_rows =
-        app.visible_visual_rows(content_area.width as usize, content_area.height as usize);
-
-    if app.config().line_numbers {
-        draw_gutter(frame, gutter_area, gutter_width, &visual_rows);
+    let leaves = app.layout.leaf_rects(windows_area);
+    for separator in app.layout.separator_rects(windows_area) {
+        draw_window_separator(frame, separator);
     }
-    draw_content(frame, content_area, app, &visual_rows);
-    draw_status(frame, status_area, app);
+
+    let mut active_content: Option<(Rect, Vec<crate::wrap::VisualRow>)> = None;
+
+    for (window_id, window_area) in leaves {
+        let is_active = window_id == app.active_window;
+
+        // A linha de status desta janela fica embaixo do seu próprio
+        // conteúdo — não há mais uma status_area global.
+        let panes = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
+            .split(window_area);
+        let text_area = panes[0];
+        let status_area = panes[1];
+
+        // ADR 0007-configuracao-em-camadas.md, Parte 2: `line_numbers`
+        // desliga a régua — largura zero, todo o resto do layout segue
+        // igual, só sem a coluna.
+        let gutter_width = if app.config().line_numbers {
+            number_width(app.document_for_window(window_id).len_lines().max(1)) + 1
+        } else {
+            0
+        };
+        let cols =
+            Layout::horizontal([Constraint::Length(gutter_width as u16), Constraint::Min(1)])
+                .split(text_area);
+        let gutter_area = cols[0];
+        let content_area = cols[1];
+
+        app.ensure_cursor_visible_for_window(
+            window_id,
+            content_area.width as usize,
+            content_area.height as usize,
+        );
+
+        // Uma lista só de linhas visuais, base de régua/conteúdo/cursor
+        // — os três têm que concordar sobre onde cada linha lógica cai
+        // na tela, nunca quebrar a mesma linha duas vezes com
+        // resultado diferente no mesmo frame (docs/decisions/0011-
+        // quebra-de-linha.md) — agora por janela, não só a ativa.
+        let visual_rows = app.visible_visual_rows_for_window(
+            window_id,
+            content_area.width as usize,
+            content_area.height as usize,
+        );
+
+        if app.config().line_numbers {
+            draw_gutter(frame, gutter_area, gutter_width, &visual_rows);
+        }
+        draw_content(frame, content_area, app, window_id, &visual_rows);
+        draw_status(frame, status_area, app, window_id, is_active);
+
+        if is_active {
+            active_content = Some((content_area, visual_rows));
+        }
+    }
+
     draw_echo_area(frame, echo_area, &echo_lines);
 
     if app.command_line.is_some() {
         place_command_line_cursor(frame, echo_area, app);
     } else if app.prompt.is_some() {
         place_prompt_cursor(frame, echo_area, app);
-    } else {
+    } else if let Some((content_area, visual_rows)) = active_content {
+        // O terminal só tem um cursor de verdade — fica sempre na
+        // janela ativa (docs/decisions/0015-janelas.md §4).
         place_cursor(frame, content_area, app, &visual_rows);
     }
+}
+
+/// A linha vertical fina entre duas janelas lado a lado
+/// (`Axis::Horizontal`, docs/decisions/0015-janelas.md §4) — nenhuma
+/// caixa de 4 lados por janela (custaria 2 colunas/2 linhas por
+/// janela); janelas empilhadas não precisam de separador próprio, a
+/// linha de status de cada uma já separa.
+fn draw_window_separator(frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::styled("│", Style::default().add_modifier(Modifier::DIM)))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Uma visualização somente-leitura (diff, lista de checkpoints,
@@ -416,24 +465,37 @@ fn draw_gutter(
     );
 }
 
-fn draw_content(frame: &mut Frame, area: Rect, app: &App, rows: &[crate::wrap::VisualRow]) {
-    let selection = app.document().selection_range(app.cursor());
-    let is_review = app.modal.state() == ModalState::Review;
+fn draw_content(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    window_id: crate::window::WindowId,
+    rows: &[crate::wrap::VisualRow],
+) {
+    let document = app.document_for_window(window_id);
+    let selection = document.selection_range(app.cursor_for_window(window_id));
+    // Not the global `app.modal.state() == Review` — modal state is
+    // shared by every window, but which buffer this *window* shows
+    // isn't (docs/decisions/0015-janelas.md §4): check this window's
+    // own buffer instead, or every window would diff-render while any
+    // one of them has the review open.
+    let is_review = app.buffer_read_only_for_window(window_id);
 
     // Uma consulta só, cobrindo a tela inteira (item 2 do roadmap da
     // ADR 0010: "destaque só das linhas visíveis") — nunca uma por
     // linha, e nunca o arquivo inteiro.
     let highlights = if !is_review && app.config().syntax && !rows.is_empty() {
-        let source = app.document().full_text();
+        let source = document.full_text();
         let first_line = rows[0].logical_line;
         let last_line = rows[rows.len() - 1].logical_line;
-        let start_byte = app.document().line_to_byte(first_line) as u32;
-        let end_byte = if last_line + 1 >= app.document().len_lines() {
-            app.document().len_bytes() as u32
+        let start_byte = document.line_to_byte(first_line) as u32;
+        let end_byte = if last_line + 1 >= document.len_lines() {
+            document.len_bytes() as u32
         } else {
-            app.document().line_to_byte(last_line + 1) as u32
+            document.line_to_byte(last_line + 1) as u32
         };
-        app.highlighter().highlights(&source, start_byte..end_byte)
+        app.highlighter_for_window(window_id)
+            .highlights(&source, start_byte..end_byte)
     } else {
         Vec::new()
     };
@@ -442,14 +504,14 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App, rows: &[crate::wrap::V
         .iter()
         .map(|row| {
             if is_review {
-                review_line(app.document().line(row.logical_line).into_owned())
+                review_line(document.line(row.logical_line).into_owned())
             } else {
-                render_visual_row(app, row, &highlights, selection)
+                render_visual_row(app, window_id, row, &highlights, selection)
             }
         })
         .collect();
     frame.render_widget(
-        Paragraph::new(lines).scroll((0, app.scroll_left() as u16)),
+        Paragraph::new(lines).scroll((0, app.scroll_left_for_window(window_id) as u16)),
         area,
     );
 }
@@ -463,11 +525,13 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App, rows: &[crate::wrap::V
 /// continuação.
 fn render_visual_row(
     app: &App,
+    window_id: crate::window::WindowId,
     row: &crate::wrap::VisualRow,
     highlights: &[nas_syntax::HighlightSpan],
     selection: Option<(usize, usize)>,
 ) -> Line<'static> {
-    let line_text = app.document().line(row.logical_line);
+    let document = app.document_for_window(window_id);
+    let line_text = document.line(row.logical_line);
     let seg = row.segment;
     let seg_text: String = line_text
         .chars()
@@ -475,8 +539,8 @@ fn render_visual_row(
         .take(seg.end_char - seg.start_char)
         .collect();
 
-    let line_start_char = app.document().line_start_offset(row.logical_line);
-    let line_start_byte = app.document().line_to_byte(row.logical_line);
+    let line_start_char = document.line_start_offset(row.logical_line);
+    let line_start_byte = document.line_to_byte(row.logical_line);
     let seg_start_char = line_start_char + seg.start_char;
     let seg_start_byte = line_start_byte + crate::app::char_to_byte_in(&line_text, seg.start_char);
     drop(line_text);
@@ -634,18 +698,30 @@ fn review_line(text: String) -> Line<'static> {
 /// modificado, posição do cursor. Nunca substituída por mensagem,
 /// prompt ou dica — essas são passageiras, e vivem na echo area,
 /// abaixo (docs/keys.md regra 8).
-fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
-    let style = Style::default().add_modifier(Modifier::REVERSED);
-
-    let name = buffer_name(app.document());
-    let modified = if app.document().is_modified() {
-        " [+]"
+/// Uma linha de status por janela (docs/decisions/0015-janelas.md
+/// §4): a ativa no estilo de sempre (vídeo reverso); as outras
+/// apagadas (`Modifier::DIM`) — essa diferença de estilo é o que
+/// distingue qual janela está ativa, não uma borda. O rótulo de modo
+/// (`[V]`/`[I]`/...) só aparece na ativa: o modo (Insert/Visual/...)
+/// é global, uma propriedade de "com qual janela você está
+/// interagindo agora", não de toda janela ao mesmo tempo.
+fn draw_status(frame: &mut Frame, area: Rect, app: &App, window_id: crate::window::WindowId, is_active: bool) {
+    let style = if is_active {
+        Style::default().add_modifier(Modifier::REVERSED)
     } else {
-        ""
+        Style::default().add_modifier(Modifier::DIM)
     };
-    let name = format!("[{}] {name}{modified}", app.modal.status_label());
 
-    let position = app.document().cursor_position(app.cursor());
+    let document = app.document_for_window(window_id);
+    let name = buffer_name(document);
+    let modified = if document.is_modified() { " [+]" } else { "" };
+    let name = if is_active {
+        format!("[{}] {name}{modified}", app.modal.status_label())
+    } else {
+        format!("{name}{modified}")
+    };
+
+    let position = document.cursor_position(app.cursor_for_window(window_id));
     let position_text = format!("{}:{}", position.line + 1, position.column + 1);
     let position_width = (position_text.chars().count() as u16).min(area.width);
 
