@@ -316,7 +316,7 @@ seguinte, **sem** Ctrl, escolhe o comando — mesma ideia do líder
 | `Ctrl+t r` | restaurar um checkpoint | `r`estaurar, livre |
 | `Ctrl+t a` | autoria — histórico de edições do arquivo atual | `b` já é `Ctrl+b` (buffer); `a`utoria |
 | `Ctrl+t m` | histórico de mensagens (echo area) num overlay | `m`ensagens, livre |
-| `Ctrl+t v` | revisar — abre direto, no checkpoint padrão (§5.10) | `v`er/revisar, livre |
+| `Ctrl+t v` | revisar — abre numa janela nova, ao lado da ativa, no checkpoint padrão (§5.10); já havendo uma, só dá foco a ela | `v`er/revisar, livre |
 | `Ctrl+t V` | revisar — abre a lista de checkpoints pra escolher | Shift leva a ação ao extremo (regra 3): em vez do caminho direto, mostra **todas** as opções antes de decidir |
 | `Ctrl+t z` | apagar o histórico do projeto (exige digitar "apagar") | sem uso melhor por perto; ação rara e destrutiva, letra "longe" das outras |
 
@@ -346,6 +346,12 @@ A nova janela sempre fica com o mesmo cursor/rolagem da janela que a
 originou — editar depois em qualquer uma das duas não desloca o
 cursor da outra errado: a outra janela mapeia sua posição através da
 edição (`Cursor::after_change`), não refaz a edição do zero.
+
+`Ctrl+w ;`/`Ctrl+w k` com a janela de revisão ativa são recusados (com
+aviso na echo area, não um erro silencioso) — a revisão só é
+interativa como uma única janela (§5.10), então dividi-la deixaria um
+segundo lado mostrando o mesmo buffer somente-leitura sem como
+conduzir a sessão por ali.
 
 ### 5.8 Classe alternar (Alt, em todos os estados)
 
@@ -509,7 +515,19 @@ Primeiro estado além de Insert/Visual/Sequential (§2/§5.4) — um
 buffer somente leitura com os trechos alterados de uma sessão de IA
 (ou de outro checkpoint escolhido), um por arquivo tocado
 (docs/decisions/0008-modo-de-revisao.md). Aberto por `Ctrl+t v`/
-`Ctrl+t V` (§5.7), nunca por uma tecla do próprio Visual.
+`Ctrl+t V` (§5.7), nunca por uma tecla do próprio Visual, numa janela
+nova ao lado da ativa (docs/decisions/0015-windows.md §5) — não mais
+substituindo o buffer da janela ativa.
+
+**O estado modal segue o foco.** `Review` só vale enquanto a janela
+da revisão é a ativa: mudar o foco pra ela (`Ctrl+t v`, ou
+`Alt+direção`/`Ctrl+w` indo até ela) entra em `Review`; sair da janela
+da revisão por qualquer um desses mesmos caminhos volta pro `Visual`.
+As teclas da tabela abaixo (aceitar/rejeitar/navegar por trecho) só
+fazem algo com a janela de revisão ativa — na janela do código ao
+lado, as mesmas teclas valem como `[visual]` normalmente. Fechar essa
+janela (`Esc`, `Ctrl+w f`, ou `Ctrl+w s` a partir de outra janela)
+encerra a sessão.
 
 **Mecanismo: uma camada sobre o `[visual]` resolvido, não uma cópia
 dele.** `[review]`, em `default.toml`, só declara o que é novo pra
@@ -533,7 +551,7 @@ bloqueada avisa na echo area, nunca falha em silêncio.
 | `H k` / `H l` | próximo / arquivo anterior | `H` (Shift de `h`) escala trecho → arquivo — regra 3, o mesmo salto de escala que leva palavra a parágrafo; só existe em `[review]`, porque "mais de um arquivo" só faz sentido aqui |
 | `Enter` | aceita o trecho sob o cursor (marca como revisado, persiste) | reaproveita o que `Enter` já significa em todo outro estado — avançar/confirmar o que está pendente (Visual: entra no Insert; Sequential: executa a frase) |
 | `u` | rejeita o trecho sob o cursor (desfaz, só no arquivo real, se o texto ainda for o que a IA deixou) | não é uma tecla nova: é o `u` de sempre (desfazer), com o alvo "o trecho atual" em vez de "a última transação" — mesmo significado, alvo diferente |
-| `g h` | abre o arquivo real na linha do trecho, sai da revisão | vive em `[prefixes.go]` (§5.5), não em `[review]` — compõe "ir para" (`g`) com "trecho" (`h`), por isso continua global |
+| `g h` | manda o trecho sob o cursor pra janela irmã (arquivo real, na linha certa), sem sair da revisão | vive em `[prefixes.go]` (§5.5), não em `[review]` — compõe "ir para" (`g`) com "trecho" (`h`), por isso continua global, inclusive fora da janela de revisão |
 | `Esc` | sai da revisão, volta pro Visual | um degrau a mais na mesma cascata de `Esc` de sempre (cancela pendente; sem pendente, desfaz seleção; sem seleção, isto) |
 
 `h` fica fixado como um radical do nas **inteiro**, não só da

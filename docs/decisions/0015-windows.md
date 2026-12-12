@@ -179,26 +179,73 @@ state() == Review` would wrongly diff-render every window the moment
 any one of them had the review buffer open, since the modal state is
 shared by all of them.
 
-### 5. Integrations (summary — detail in PR 2)
+### 5. Integrations (PR 2 — review beside the code)
 
-- `Ctrl+t v` opens the review in a new window beside the code instead
-  of swapping the active buffer; `g h` sends a hunk to the **sibling**
-  window in the split, without closing the review.
-- Live review updates (already shipped, PR #46) keep working with the
-  review's window out of focus, preserving that window's own cursor
-  position across a re-render.
-- `Ctrl+o`/buffer switching act on `windows[active_window].buffer`,
-  not a global index.
-- Closing a buffer (`Ctrl+k`) shown in one or more windows: this PR
-  already makes every window pointing at the closed buffer fall back
-  to the most recently opened remaining buffer (or a fresh empty
-  buffer, if none remain) — the index-shifting bookkeeping this needs
-  stops being optional the moment more than one window can exist at
-  all, not a PR 2 nicety. PR 2 is only the richer buffer-switching UX
-  around it.
-- Syntax highlighting and line wrap already respect each window's own
-  width for free (both are pure functions of `(text, width)`,
-  parametrized per call) — PR 2 only needs a visual confirmation test.
+`Ctrl+t v`/`Ctrl+t V` open the review in a new window beside the
+active one (`App::split_from`, a horizontal split) instead of
+swapping the active buffer. If a review window already exists,
+opening again just focuses it and loads the (possibly different)
+checkpoint into its existing buffer — no second window or buffer. Who
+was active at the time (`ReviewSession::origin_window`) and the
+review's own window (`ReviewSession::window_id`) are both tracked
+explicitly; nothing about review's position or identity is inferred
+from `active_window` after that.
+
+**Modal state follows focus.** `ModalState::Review` only holds while
+the review window is the active one — `App::set_active_window` (every
+assignment to `active_window` goes through it) calls
+`sync_modal_for_active_window`, which switches to `Review` on
+entering the review window and back to `Visual` on leaving it, the
+same transition `Ctrl+t v`/`Esc` already made explicitly. Every
+review action (`current_review_hunk`, accept/reject, `h`/`H`
+navigation, the live-update rebuild) reads and writes the review
+window's own cursor (`ReviewSession::window_id`) directly, never
+`active_window` — the two can now differ (the user alt-focused away)
+without corrupting either window's state. A consequence: pressing the
+review's keys (`Enter`, `u`, `h`/`H`) only does something while the
+review window is active; from the code window beside it, the same
+keys fall through to `[visual]` as normal.
+
+`g h` sends the hunk under the review window's own cursor to another
+window, **without** closing the review or moving focus away from it
+— a visual "look over there," not "take me there." The target, in
+order of preference: `origin_window`, if it still exists; else the
+review window's tree sibling (`WindowTree::sibling` — a leaf found by
+walking up to the nearest enclosing `Split` and back down the other
+side, so it still finds the right window if that side has been split
+further since); else (review ended up as the only window, e.g. via
+`Ctrl+w s`) a brand new split is created for it, same mechanism as
+opening the review itself.
+
+`Ctrl+o`/`Ctrl+b`/`Ctrl+k` act on `active_window` only, as already
+true from PR 1's `set_active_buffer_index` — the one thing PR 2 added
+is scoping *when they end review* to match: only when the active
+window is the review's own. From the code window beside it, these
+leave review running untouched. Ending review this way
+(`end_review_session`) does bookkeeping only (log entry, remove the
+buffer, fall back any window still on it to the most recently opened
+remaining buffer — same fallback `Ctrl+k` always used, cursor/scroll
+included) and does **not** collapse the split: that window gets
+reused for whatever the action opens next. `Ctrl+q` always ends
+review this way regardless of focus. `Esc` (`close_review`) is the
+one path that also collapses the split (unless the review window is
+the only one left, in which case there's nothing to collapse — the
+fallback above already repointed it at another buffer). `Ctrl+w f` on
+the review window, or `Ctrl+w s` from a different window, end the
+session the same way `Esc` effectively does, each from its own
+window-management path, then let their own window-removal logic pick
+what's active next; `Ctrl+w s` *from* the review window (keeping it
+as the sole window) does not end the session. `Ctrl+w ;`/`Ctrl+w k`
+refuse (status message, no-op) while the review window is active — a
+second window on the same read-only buffer has nothing to drive it.
+- Closing a buffer (`Ctrl+k`) shown in one or more windows: already
+  generic since PR 1 (every window pointing at the closed buffer falls
+  back to the most recently opened remaining buffer, or a fresh empty
+  buffer if none remain) — PR 2 adds an `insta` snapshot as the visual
+  confirmation, alongside the logic test PR 1 already had.
+- Syntax highlighting and line wrap already respected each window's
+  own width for free (both are pure functions of `(text, width)`,
+  parametrized per call) — nothing to add for review specifically.
 
 ### 6. Performance
 
