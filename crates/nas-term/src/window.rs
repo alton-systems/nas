@@ -1,0 +1,509 @@
+//! Windows (splits): docs/decisions/0015-janelas.md.
+//!
+//! A `Window` is a view over a `Buffer` with its own cursor and
+//! scroll — the same buffer can be shown in more than one `Window` at
+//! once, each with an independent cursor/selection/scroll (Emacs/
+//! Helix-style). `WindowTree` is the on-screen arrangement: a binary
+//! tree of splits, always dividing exactly one existing window into
+//! two (never an n-ary layout with a weight list) — the same thing
+//! Emacs/Vim/Helix do.
+
+use std::collections::HashMap;
+
+use nas_editor::Cursor;
+use ratatui::layout::{Constraint, Layout, Rect};
+
+/// Identifies an open buffer in `App::buffers` — a plain index today.
+/// Buffer removal (closing a buffer that is still shown in a window)
+/// is out of scope for this PR (docs/decisions/0015-janelas.md
+/// "Fora de escopo desta ADR") — `App::buffers` never shrinks or
+/// reorders yet, so an index is stable for as long as any `Window`
+/// can reference it. If/when closing a buffer needs to remove it
+/// from `App::buffers`, this should become a generation-checked id
+/// instead of a bare index.
+pub type BufferId = usize;
+
+/// A window's identity — monotonic, never recycled, so that closing a
+/// window can never leave a dangling reference that happens to alias
+/// a freshly created one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WindowId(pub u64);
+
+/// A view over a buffer: its own cursor/selection and its own scroll
+/// position. `wrap_override`/`read_only`/the syntax highlighter stay
+/// on `Buffer` (per-document, not per-window — nothing in the
+/// requirements asks for two windows on the same buffer to wrap
+/// differently, and keeping it on `Buffer` is simpler).
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub buffer: BufferId,
+    pub cursor: Cursor,
+    pub scroll: crate::wrap::ScrollAnchor,
+    pub scroll_left: usize,
+}
+
+impl Window {
+    pub fn new(buffer: BufferId) -> Self {
+        Self {
+            buffer,
+            cursor: Cursor::at_start(),
+            scroll: crate::wrap::ScrollAnchor::default(),
+            scroll_left: 0,
+        }
+    }
+}
+
+/// Which side of a split holds the larger share when growing/
+/// shrinking, and which direction `App::focus_window` looks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    /// Side by side (left/right) — matches `ratatui::layout::Layout::horizontal`.
+    Horizontal,
+    /// Stacked (top/bottom) — matches `ratatui::layout::Layout::vertical`.
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The on-screen arrangement of windows: a leaf is one visible
+/// window; a split divides its area into two, `ratio` being the
+/// fraction (0.0..=1.0) of the area given to `first`.
+#[derive(Debug, Clone)]
+pub enum WindowTree {
+    Leaf(WindowId),
+    Split {
+        axis: Axis,
+        ratio: f32,
+        first: Box<WindowTree>,
+        second: Box<WindowTree>,
+    },
+}
+
+/// Smallest/largest share a split side may be shrunk/grown to — keeps
+/// `grow_window`/`shrink_window` from collapsing a window to nothing.
+const MIN_RATIO: f32 = 0.1;
+const MAX_RATIO: f32 = 1.0 - MIN_RATIO;
+const RESIZE_STEP: f32 = 0.05;
+
+impl WindowTree {
+    pub fn leaf(id: WindowId) -> Self {
+        WindowTree::Leaf(id)
+    }
+
+    /// All `(WindowId, ratio-weighted rectangle)` pairs are computed by
+    /// `ui::window_rects` (it needs an actual `Rect` to subdivide);
+    /// this just lists every window id in the tree, in layout order —
+    /// used wherever a `Rect` isn't needed (iterating to sync state,
+    /// finding a sibling, counting windows).
+    pub fn window_ids(&self) -> Vec<WindowId> {
+        let mut ids = Vec::new();
+        self.collect_ids(&mut ids);
+        ids
+    }
+
+    fn collect_ids(&self, out: &mut Vec<WindowId>) {
+        match self {
+            WindowTree::Leaf(id) => out.push(*id),
+            WindowTree::Split { first, second, .. } => {
+                first.collect_ids(out);
+                second.collect_ids(out);
+            }
+        }
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        match self {
+            WindowTree::Leaf(leaf) => *leaf == id,
+            WindowTree::Split { first, second, .. } => first.contains(id) || second.contains(id),
+        }
+    }
+
+    /// Replaces the leaf `target` with a `Split` of `target` (as
+    /// `first`) and a new leaf `new_window` (as `second`), at an even
+    /// 50/50 ratio. Does nothing if `target` isn't a leaf of this
+    /// tree (shouldn't happen — `target` is always `active_window`,
+    /// which always exists).
+    pub fn split(&mut self, target: WindowId, axis: Axis, new_window: WindowId) {
+        match self {
+            WindowTree::Leaf(id) if *id == target => {
+                *self = WindowTree::Split {
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(WindowTree::Leaf(target)),
+                    second: Box::new(WindowTree::Leaf(new_window)),
+                };
+            }
+            WindowTree::Leaf(_) => {}
+            WindowTree::Split { first, second, .. } => {
+                first.split(target, axis, new_window);
+                second.split(target, axis, new_window);
+            }
+        }
+    }
+
+    /// Removes the leaf `target` from the tree, collapsing its parent
+    /// `Split` into just the sibling subtree. Returns `false` (no-op)
+    /// if `target` is the tree's only window — closing the last
+    /// window is refused by the caller, not here.
+    pub fn remove(&mut self, target: WindowId) -> bool {
+        match self {
+            WindowTree::Leaf(_) => false,
+            WindowTree::Split { first, second, .. } => {
+                if let WindowTree::Leaf(id) = first.as_ref()
+                    && *id == target
+                {
+                    *self = (**second).clone();
+                    return true;
+                }
+                if let WindowTree::Leaf(id) = second.as_ref()
+                    && *id == target
+                {
+                    *self = (**first).clone();
+                    return true;
+                }
+                first.remove(target) || second.remove(target)
+            }
+        }
+    }
+
+    /// Sets every `ratio` in the tree to `0.5` — "equalize windows",
+    /// the whole tree, not just the split nearest the active window
+    /// (matches Vim's `Ctrl+w =`).
+    pub fn equalize(&mut self) {
+        if let WindowTree::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = 0.5;
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    /// Adjusts the ratio of the nearest ancestor `Split` of `target`
+    /// so that `target`'s own share grows (`grow: true`) or shrinks by
+    /// `RESIZE_STEP`, clamped to `[MIN_RATIO, MAX_RATIO]`. No-op if
+    /// `target` is the tree's only window (no ancestor split exists).
+    pub fn resize(&mut self, target: WindowId, grow: bool) {
+        self.resize_within(target, grow);
+    }
+
+    /// Returns `true` once `target` has been found and (if it was a
+    /// direct leaf child of some `Split`) that split's ratio has been
+    /// adjusted — recursion stops crediting the resize to any
+    /// ancestor further up once the nearest enclosing split handled
+    /// it.
+    fn resize_within(&mut self, target: WindowId, grow: bool) -> bool {
+        match self {
+            WindowTree::Leaf(id) => *id == target,
+            WindowTree::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if let WindowTree::Leaf(id) = first.as_ref()
+                    && *id == target
+                {
+                    let delta = if grow { RESIZE_STEP } else { -RESIZE_STEP };
+                    *ratio = (*ratio + delta).clamp(MIN_RATIO, MAX_RATIO);
+                    return true;
+                }
+                if let WindowTree::Leaf(id) = second.as_ref()
+                    && *id == target
+                {
+                    // `ratio` is `first`'s share, so growing `second`
+                    // means shrinking `ratio`, and vice versa.
+                    let delta = if grow { -RESIZE_STEP } else { RESIZE_STEP };
+                    *ratio = (*ratio + delta).clamp(MIN_RATIO, MAX_RATIO);
+                    return true;
+                }
+                first.resize_within(target, grow) || second.resize_within(target, grow)
+            }
+        }
+    }
+
+    /// Every leaf's on-screen `Rect` within `area` — the geometric
+    /// realization of the tree, used both to draw each window
+    /// (`ui::draw`) and to find "the window to the left/right/below/
+    /// above" (`App::focus_window`). No 4-sided border per window
+    /// (that would cost 2 columns/2 rows of screen real estate per
+    /// window — rejected, docs/decisions/0015-janelas.md §4): a
+    /// `Horizontal` split reserves exactly 1 column between its two
+    /// children for a thin separator line (see `separator_rects`); a
+    /// `Vertical` split needs no separator of its own, since each
+    /// leaf's own status line (drawn at the bottom of its content)
+    /// already visually separates it from the window below.
+    pub fn leaf_rects(&self, area: Rect) -> Vec<(WindowId, Rect)> {
+        let mut leaves = Vec::new();
+        let mut separators = Vec::new();
+        self.collect_rects(area, &mut leaves, &mut separators);
+        leaves
+    }
+
+    /// The 1-column-wide separator strips between side-by-side
+    /// (`Horizontal`) windows — `ui::draw` paints a vertical line on
+    /// each. Empty wherever every split in the tree is `Vertical`
+    /// (stacked windows need no separator of their own).
+    pub fn separator_rects(&self, area: Rect) -> Vec<Rect> {
+        let mut leaves = Vec::new();
+        let mut separators = Vec::new();
+        self.collect_rects(area, &mut leaves, &mut separators);
+        separators
+    }
+
+    /// The window geometrically adjacent to `from` in `direction`,
+    /// within `area` — `App::focus_window` (`Alt+j`/`;`/`k`/`l`,
+    /// docs/keys.md §5.8). Candidates must overlap `from`'s `Rect` on
+    /// the perpendicular axis (so a window only reachable diagonally
+    /// doesn't count); among those, the closest one wins. `None` if
+    /// `from` isn't the tree's only window-less edge in that
+    /// direction (there's nothing that way, or `from` isn't in the
+    /// tree at all).
+    pub fn focus_in_direction(
+        &self,
+        area: Rect,
+        from: WindowId,
+        direction: Direction,
+    ) -> Option<WindowId> {
+        let leaves = self.leaf_rects(area);
+        let from_rect = leaves.iter().find(|(id, _)| *id == from)?.1;
+        leaves
+            .iter()
+            .filter(|(id, _)| *id != from)
+            .filter(|(_, rect)| is_adjacent(from_rect, *rect, direction))
+            .min_by_key(|(_, rect)| distance(from_rect, *rect, direction))
+            .map(|(id, _)| *id)
+    }
+
+    fn collect_rects(
+        &self,
+        area: Rect,
+        leaves: &mut Vec<(WindowId, Rect)>,
+        separators: &mut Vec<Rect>,
+    ) {
+        match self {
+            WindowTree::Leaf(id) => leaves.push((*id, area)),
+            WindowTree::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => match axis {
+                Axis::Horizontal => {
+                    let separator_width = if area.width > 1 { 1 } else { 0 };
+                    let remaining = area.width.saturating_sub(separator_width);
+                    let first_width = ((remaining as f32) * ratio).round() as u16;
+                    let first_width = first_width.clamp(0, remaining);
+                    let second_width = remaining - first_width;
+                    let cols = Layout::horizontal([
+                        Constraint::Length(first_width),
+                        Constraint::Length(separator_width),
+                        Constraint::Length(second_width),
+                    ])
+                    .split(area);
+                    first.collect_rects(cols[0], leaves, separators);
+                    if separator_width > 0 {
+                        separators.push(cols[1]);
+                    }
+                    second.collect_rects(cols[2], leaves, separators);
+                }
+                Axis::Vertical => {
+                    let first_height = ((area.height as f32) * ratio).round() as u16;
+                    let first_height = first_height.clamp(0, area.height);
+                    let second_height = area.height - first_height;
+                    let rows = Layout::vertical([
+                        Constraint::Length(first_height),
+                        Constraint::Length(second_height),
+                    ])
+                    .split(area);
+                    first.collect_rects(rows[0], leaves, separators);
+                    second.collect_rects(rows[1], leaves, separators);
+                }
+            },
+        }
+    }
+}
+
+/// Whether `candidate` lies in `direction` from `from`, close enough
+/// on the perpendicular axis to actually overlap it — purely
+/// geometric, no knowledge of the tree's shape (so an L-shaped
+/// 3-window layout still resolves "the window above" correctly, not
+/// just simple side-by-side/stacked pairs).
+fn is_adjacent(from: Rect, candidate: Rect, direction: Direction) -> bool {
+    let vertical_overlap =
+        candidate.y < from.y + from.height && candidate.y + candidate.height > from.y;
+    let horizontal_overlap =
+        candidate.x < from.x + from.width && candidate.x + candidate.width > from.x;
+    match direction {
+        Direction::Left => candidate.x + candidate.width <= from.x && vertical_overlap,
+        Direction::Right => candidate.x >= from.x + from.width && vertical_overlap,
+        Direction::Up => candidate.y + candidate.height <= from.y && horizontal_overlap,
+        Direction::Down => candidate.y >= from.y + from.height && horizontal_overlap,
+    }
+}
+
+/// How far `candidate` is from `from` along `direction` — smaller is
+/// closer; used to pick the nearest adjacent window when more than
+/// one qualifies.
+fn distance(from: Rect, candidate: Rect, direction: Direction) -> u16 {
+    match direction {
+        Direction::Left => from.x.saturating_sub(candidate.x + candidate.width),
+        Direction::Right => candidate.x.saturating_sub(from.x + from.width),
+        Direction::Up => from.y.saturating_sub(candidate.y + candidate.height),
+        Direction::Down => candidate.y.saturating_sub(from.y + from.height),
+    }
+}
+
+/// A flat `HashMap`-backed registry of open windows, keyed by
+/// monotonic, never-recycled `WindowId`s — closing a window removes
+/// its entry here (and from the `WindowTree`), but never reuses its
+/// id.
+#[derive(Debug, Default)]
+pub struct Windows {
+    map: HashMap<WindowId, Window>,
+    next_id: u64,
+}
+
+impl Windows {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, window: Window) -> WindowId {
+        let id = WindowId(self.next_id);
+        self.next_id += 1;
+        self.map.insert(id, window);
+        id
+    }
+
+    pub fn get(&self, id: WindowId) -> Option<&Window> {
+        self.map.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: WindowId) -> Option<&mut Window> {
+        self.map.get_mut(&id)
+    }
+
+    pub fn remove(&mut self, id: WindowId) {
+        self.map.remove(&id);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (WindowId, &mut Window)> {
+        self.map.iter_mut().map(|(id, window)| (*id, window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(tree: &WindowTree) -> Vec<u64> {
+        tree.window_ids().into_iter().map(|id| id.0).collect()
+    }
+
+    #[test]
+    fn split_turns_a_leaf_into_a_two_way_split_at_an_even_ratio() {
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        assert_eq!(ids(&tree), vec![0, 1]);
+        match tree {
+            WindowTree::Split { ratio, axis, .. } => {
+                assert_eq!(ratio, 0.5);
+                assert_eq!(axis, Axis::Horizontal);
+            }
+            WindowTree::Leaf(_) => panic!("expected a split"),
+        }
+    }
+
+    #[test]
+    fn remove_collapses_the_split_into_the_sibling() {
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Vertical, WindowId(1));
+        assert!(tree.remove(WindowId(0)));
+        assert_eq!(ids(&tree), vec![1]);
+    }
+
+    #[test]
+    fn remove_of_the_only_window_is_a_no_op() {
+        let mut tree = WindowTree::leaf(WindowId(0));
+        assert!(!tree.remove(WindowId(0)));
+        assert_eq!(ids(&tree), vec![0]);
+    }
+
+    #[test]
+    fn equalize_resets_every_ratio_in_the_whole_tree() {
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        tree.split(WindowId(1), Axis::Vertical, WindowId(2));
+        tree.resize(WindowId(2), true);
+        tree.resize(WindowId(2), true);
+        tree.equalize();
+        fn all_ratios_are_half(tree: &WindowTree) -> bool {
+            match tree {
+                WindowTree::Leaf(_) => true,
+                WindowTree::Split {
+                    ratio,
+                    first,
+                    second,
+                    ..
+                } => *ratio == 0.5 && all_ratios_are_half(first) && all_ratios_are_half(second),
+            }
+        }
+        assert!(all_ratios_are_half(&tree));
+    }
+
+    #[test]
+    fn resize_grows_the_target_regardless_of_which_side_it_is_on() {
+        // window 1 is `second` of the split with window 0 — growing it
+        // must still move the ratio in window 1's favor (ratio is
+        // "share of `first`", so growing `second` *decreases* it).
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        tree.resize(WindowId(1), true);
+        let WindowTree::Split { ratio, .. } = tree else {
+            panic!("expected a split")
+        };
+        assert!(
+            ratio < 0.5,
+            "growing the second child should shrink ratio, got {ratio}"
+        );
+
+        let mut tree2 = WindowTree::leaf(WindowId(0));
+        tree2.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        tree2.resize(WindowId(0), true);
+        let WindowTree::Split { ratio: ratio2, .. } = tree2 else {
+            panic!("expected a split")
+        };
+        assert!(
+            ratio2 > 0.5,
+            "growing the first child should grow ratio, got {ratio2}"
+        );
+    }
+
+    #[test]
+    fn resize_never_crosses_the_min_max_bounds() {
+        let mut tree = WindowTree::leaf(WindowId(0));
+        tree.split(WindowId(0), Axis::Horizontal, WindowId(1));
+        for _ in 0..100 {
+            tree.resize(WindowId(1), true);
+        }
+        let WindowTree::Split { ratio, .. } = tree else {
+            panic!("expected a split")
+        };
+        assert!(ratio >= MIN_RATIO && ratio <= MAX_RATIO);
+    }
+}

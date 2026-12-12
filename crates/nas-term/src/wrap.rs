@@ -659,8 +659,9 @@ mod tests {
     #[test]
     fn forward_e_backward_anchor_sao_consistentes() {
         let mut document = Document::empty();
+        let mut cursor = nas_editor::Cursor::at_start();
         for ch in "primeira linha bem longa que quebra\nsegunda\nterceira".chars() {
-            document.insert_char(ch);
+            document.insert_char(&mut cursor, ch);
         }
         let width = 10;
         let rows = forward_rows(&document, true, width, ScrollAnchor::default(), 4);

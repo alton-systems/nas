@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use nas_editor::{Document, OpenError, RegionObject};
+use nas_editor::{Document, OpenError, RegionObject, TextChange};
 use nas_history::{
     Author, CheckpointManifest, ExcludedReason, FileChange, Journal, ProjectId, format_timestamp,
 };
@@ -62,21 +62,12 @@ const STATUS_MESSAGE_LIFETIME: Duration = Duration::from_secs(4);
 /// primeiro — além disso, a mais antiga é descartada.
 const MESSAGE_HISTORY_LIMIT: usize = 1000;
 
-/// Um buffer aberto: o documento mais o estado de rolagem que é dele,
-/// não da aplicação como um todo (voltar a um buffer deveria mostrar
-/// onde você o deixou). O cursor, a seleção e o histórico de desfazer
-/// já são do próprio `Document`.
+/// Um buffer aberto: o documento, mais o que é dele independente de
+/// qualquer janela (docs/decisions/0015-janelas.md §1) — cursor,
+/// seleção e rolagem agora vivem em [`crate::window::Window`], uma
+/// por janela que mostra este buffer, não aqui.
 pub struct Buffer {
     pub document: Document,
-    /// Âncora de rolagem vertical — linha lógica mais quantos
-    /// segmentos visuais dela já rolaram pra fora
-    /// (docs/decisions/0011-quebra-de-linha.md §5). `sub` é sempre
-    /// `0` sem quebra ligada.
-    pub scroll: crate::wrap::ScrollAnchor,
-    /// Rolagem horizontal (em colunas visuais) — só usada sem
-    /// quebra; com a quebra ligada, nunca precisa rolar pro lado
-    /// (item 5 do roadmap da etapa 0011), e fica travada em `0`.
-    pub scroll_left: usize,
     /// `true` só para o buffer sintético da revisão
     /// (docs/decisions/0008-modo-de-revisao.md §2) — nunca lido nem
     /// escrito em disco. Bloqueia `Ctrl+s`/`Ctrl+r` (sem caminho pra
@@ -86,6 +77,19 @@ pub struct Buffer {
     /// não se beneficia de quebra visual, e simplifica a revisão não
     /// ter que lidar com as duas coisas juntas.
     pub read_only: bool,
+    /// Where a window's cursor/scroll should pick up from the next
+    /// time any window switches to show this buffer — this is what
+    /// used to be `Document`'s own `cursor`/`Buffer`'s own `scroll`
+    /// fields before windows existed (docs/decisions/0015-janelas.md
+    /// §1): switching a window to a different buffer no longer
+    /// carries that window's current cursor along (it belongs to the
+    /// buffer it was looking at), so "leave a buffer, come back, the
+    /// cursor is where you left it" needs the buffer itself to
+    /// remember it. Updated by `App::set_window_buffer` every time a
+    /// window stops pointing at this buffer.
+    last_cursor: nas_editor::Cursor,
+    last_scroll: crate::wrap::ScrollAnchor,
+    last_scroll_left: usize,
     /// `Some(b)` depois de `M-w` (`toggle-wrap`,
     /// docs/decisions/0011-quebra-de-linha.md §1/§4) neste buffer —
     /// vence o que `config.toml` (`wrap`) decidiria por extensão,
@@ -122,8 +126,9 @@ impl Buffer {
         let (highlighter, highlighted_source, highlighter_revision) = highlighter_for(&document);
         Self {
             document,
-            scroll: crate::wrap::ScrollAnchor::default(),
-            scroll_left: 0,
+            last_cursor: nas_editor::Cursor::at_start(),
+            last_scroll: crate::wrap::ScrollAnchor::default(),
+            last_scroll_left: 0,
             read_only: false,
             wrap_override: None,
             highlighter,
@@ -136,8 +141,9 @@ impl Buffer {
         let (highlighter, highlighted_source, highlighter_revision) = highlighter_for(&document);
         Self {
             document,
-            scroll: crate::wrap::ScrollAnchor::default(),
-            scroll_left: 0,
+            last_cursor: nas_editor::Cursor::at_start(),
+            last_scroll: crate::wrap::ScrollAnchor::default(),
+            last_scroll_left: 0,
             read_only: true,
             wrap_override: None,
             highlighter,
@@ -367,7 +373,15 @@ pub struct Prompt {
 
 pub struct App {
     pub buffers: Vec<Buffer>,
-    pub active: usize,
+    /// Every open window, keyed by a monotonic id — docs/decisions/
+    /// 0015-janelas.md §1. More than one window may point at the
+    /// same `buffers` entry, each with its own cursor/scroll.
+    pub windows: crate::window::Windows,
+    /// The on-screen arrangement of `windows` — a binary tree of
+    /// splits (docs/decisions/0015-janelas.md §2).
+    pub layout: crate::window::WindowTree,
+    /// Which window receives keys and movement right now.
+    pub active_window: crate::window::WindowId,
     pub modal: Machine,
     pub should_quit: bool,
     pub quit_confirm_pending: bool,
@@ -517,6 +531,14 @@ pub struct App {
     /// — guardado aqui pra `apply_action` ler sem esperar o próximo
     /// desenho.
     last_viewport: (usize, usize),
+    /// The whole window-tree region at the last draw (the root area
+    /// minus the global echo area) — `Rect::default()` (zero-sized)
+    /// until the first frame. `App::focus_window` needs an actual
+    /// `Rect` to compute each window's geometry (`WindowTree::
+    /// leaf_rects`) and find the one adjacent to the active window in
+    /// a direction; same reasoning as `last_viewport`, just for the
+    /// whole tree instead of one window's content area.
+    last_window_area: ratatui::layout::Rect,
 }
 
 /// Os caminhos efetivos de uma carga de configuração — guardados só
@@ -534,9 +556,13 @@ impl App {
     /// Traduz teclas do layout físico de teclado dado antes de repassá-las
     /// à máquina modal (ver `NAS_KEYBOARD_LAYOUT` em `main.rs`).
     pub fn with_layout(document: Document, layout: Layout) -> Self {
+        let mut windows = crate::window::Windows::new();
+        let window_id = windows.insert(crate::window::Window::new(0));
         Self {
             buffers: vec![Buffer::new(document)],
-            active: 0,
+            windows,
+            layout: crate::window::WindowTree::leaf(window_id),
+            active_window: window_id,
             modal: Machine::with_layout(layout),
             should_quit: false,
             quit_confirm_pending: false,
@@ -570,6 +596,7 @@ impl App {
             review: None,
             review_picker: None,
             last_viewport: (0, 0),
+            last_window_area: ratatui::layout::Rect::default(),
         }
     }
 
@@ -812,19 +839,246 @@ impl App {
         self.save_command_line_history();
     }
 
+    /// Which buffer the active window shows — the replacement for
+    /// the old flat `App::active` index (docs/decisions/0015-
+    /// windows.md §1): a window's `buffer` field, not a field on
+    /// `App` itself.
+    fn active_buffer_index(&self) -> usize {
+        self.buffer_index_for(self.active_window)
+    }
+
+    /// Which buffer `window_id` shows — the window-parametrized form
+    /// of `active_buffer_index`, used by every `_for_window` accessor
+    /// below so `ui::draw` can render any window, not just the active
+    /// one (docs/decisions/0015-janelas.md §4).
+    fn buffer_index_for(&self, window_id: crate::window::WindowId) -> usize {
+        self.windows
+            .get(window_id)
+            .expect("window_id always points at an existing window")
+            .buffer
+    }
+
+    /// Changes which buffer the active window shows (`Ctrl+o`,
+    /// `Ctrl+b`, opening a file...) — leaves every other window
+    /// alone, unlike the old `self.active = index`, which was the
+    /// only buffer pointer that existed.
+    fn set_active_buffer_index(&mut self, index: usize) {
+        self.set_window_buffer(self.active_window, index);
+    }
+
+    /// Points `window_id` at `new_buffer`, carrying each buffer's own
+    /// remembered cursor/scroll across the switch (`Buffer::
+    /// last_cursor`/`last_scroll`/`last_scroll_left`) — "leave a
+    /// buffer, come back, the cursor is where you left it" (today's
+    /// behavior, from when cursor/scroll lived on `Document`/`Buffer`
+    /// directly) depends on saving the window's current view into the
+    /// buffer it's leaving before adopting the new buffer's saved
+    /// view. A no-op if `window_id` already shows `new_buffer`.
+    fn set_window_buffer(&mut self, window_id: crate::window::WindowId, new_buffer: usize) {
+        let Some(window) = self.windows.get(window_id) else {
+            return;
+        };
+        let old_buffer = window.buffer;
+        if old_buffer == new_buffer {
+            return;
+        }
+        let (old_cursor, old_scroll, old_scroll_left) =
+            (window.cursor, window.scroll, window.scroll_left);
+        self.buffers[old_buffer].last_cursor = old_cursor;
+        self.buffers[old_buffer].last_scroll = old_scroll;
+        self.buffers[old_buffer].last_scroll_left = old_scroll_left;
+
+        let new_buffer_state = &self.buffers[new_buffer];
+        let (new_cursor, new_scroll, new_scroll_left) = (
+            new_buffer_state.last_cursor,
+            new_buffer_state.last_scroll,
+            new_buffer_state.last_scroll_left,
+        );
+        if let Some(window) = self.windows.get_mut(window_id) {
+            window.buffer = new_buffer;
+            window.cursor = new_cursor;
+            window.scroll = new_scroll;
+            window.scroll_left = new_scroll_left;
+        }
+    }
+
+    /// `Ctrl+w ;` — splits the active window, putting a new window
+    /// showing the same buffer (at the same cursor/scroll — splitting
+    /// duplicates the current view, like Emacs/Vim/Helix) to its
+    /// right, and gives it focus (docs/decisions/0015-janelas.md §3).
+    fn split_right(&mut self) {
+        self.split(crate::window::Axis::Horizontal);
+    }
+
+    /// `Ctrl+w k` — same as `split_right`, but below.
+    fn split_below(&mut self) {
+        self.split(crate::window::Axis::Vertical);
+    }
+
+    fn split(&mut self, axis: crate::window::Axis) {
+        let source = self
+            .windows
+            .get(self.active_window)
+            .expect("active_window always points at an existing window");
+        let (buffer, cursor, scroll, scroll_left) =
+            (source.buffer, source.cursor, source.scroll, source.scroll_left);
+        let new_window = self.windows.insert(crate::window::Window::new(buffer));
+        let created = self
+            .windows
+            .get_mut(new_window)
+            .expect("just inserted above");
+        created.cursor = cursor;
+        created.scroll = scroll;
+        created.scroll_left = scroll_left;
+
+        self.layout.split(self.active_window, axis, new_window);
+        self.active_window = new_window;
+    }
+
+    /// `Ctrl+w f` — closes the active window; the buffer it showed
+    /// stays open (docs/decisions/0015-janelas.md §3, like Emacs).
+    /// Refuses (with a status message) to close the last window.
+    fn close_window(&mut self) {
+        if self.windows.len() <= 1 {
+            self.set_status_message("Só há uma janela — nada para fechar.".to_string());
+            return;
+        }
+        let closing = self.active_window;
+        self.layout.remove(closing);
+        self.windows.remove(closing);
+        self.active_window = self
+            .layout
+            .window_ids()
+            .first()
+            .copied()
+            .expect("at least one window remains after closing a non-last one");
+    }
+
+    /// `Ctrl+w s` — keeps only the active window, closing every other
+    /// one; every buffer stays open, shown or not.
+    fn only_this_window(&mut self) {
+        let active = self.active_window;
+        for id in self.layout.window_ids() {
+            if id != active {
+                self.windows.remove(id);
+            }
+        }
+        self.layout = crate::window::WindowTree::leaf(active);
+    }
+
+    /// `Ctrl+w a`/`Ctrl+w d` — grows/shrinks the active window's share
+    /// of its nearest enclosing split.
+    fn resize_active_window(&mut self, grow: bool) {
+        let active = self.active_window;
+        self.layout.resize(active, grow);
+    }
+
+    /// Records the whole window-tree region for this frame — called
+    /// once by `ui::draw`, which is the only place that knows the
+    /// real terminal size; `App::focus_window` reads it back.
+    pub fn set_last_window_area(&mut self, area: ratatui::layout::Rect) {
+        self.last_window_area = area;
+    }
+
+    /// `Alt+j`/`Alt+;`/`Alt+k`/`Alt+l` — moves focus to the window
+    /// geometrically adjacent to the active one, in `direction`
+    /// (docs/keys.md §5.8). A no-op if there isn't one (only one
+    /// window, or nothing that way in an irregular layout) — the
+    /// Alt-direction key doing nothing is itself the feedback, same
+    /// as any other movement key already at an edge.
+    fn focus_window(&mut self, direction: crate::window::Direction) {
+        if let Some(target) =
+            self.layout
+                .focus_in_direction(self.last_window_area, self.active_window, direction)
+        {
+            self.active_window = target;
+        }
+    }
+
     pub fn document(&self) -> &Document {
-        &self.buffers[self.active].document
+        self.document_for_window(self.active_window)
+    }
+
+    /// The document `window_id` shows — used by `ui::draw` to render
+    /// every window, not just the active one.
+    pub fn document_for_window(&self, window_id: crate::window::WindowId) -> &Document {
+        &self.buffers[self.buffer_index_for(window_id)].document
     }
 
     pub fn document_mut(&mut self) -> &mut Document {
-        &mut self.buffers[self.active].document
+        let index = self.active_buffer_index();
+        &mut self.buffers[index].document
+    }
+
+    /// The active window's cursor.
+    pub fn cursor(&self) -> &nas_editor::Cursor {
+        self.cursor_for_window(self.active_window)
+    }
+
+    /// `window_id`'s own cursor — used by `ui::draw` to place every
+    /// window's cursor/selection, not just the active one's.
+    pub fn cursor_for_window(&self, window_id: crate::window::WindowId) -> &nas_editor::Cursor {
+        &self
+            .windows
+            .get(window_id)
+            .expect("window_id always points at an existing window")
+            .cursor
+    }
+
+    /// The active window's document and cursor together — needed
+    /// whenever both must be borrowed mutably at once (any movement
+    /// or edit): `self.document_mut()` and a separate cursor getter
+    /// can't be called in the same expression (both would borrow
+    /// `self` mutably), so this does the field-disjoint borrow once,
+    /// in one place.
+    pub(crate) fn document_and_cursor_mut(&mut self) -> (&mut Document, &mut nas_editor::Cursor) {
+        let (document, window) = self.document_and_window_mut();
+        (document, &mut window.cursor)
+    }
+
+    /// The active window's document and full window (cursor, scroll,
+    /// scroll_left) together — same reasoning as
+    /// `document_and_cursor_mut`, but for callers that also need to
+    /// touch scroll (`ensure_cursor_visible`).
+    fn document_and_window_mut(&mut self) -> (&mut Document, &mut crate::window::Window) {
+        self.document_and_window_mut_for(self.active_window)
+    }
+
+    /// `document_and_window_mut`, for an arbitrary window — needed by
+    /// `ensure_cursor_visible_for_window` to scroll a window other
+    /// than the active one into view (every visible window, not just
+    /// the active one, must stay scrolled to its own cursor —
+    /// docs/decisions/0015-janelas.md §4).
+    fn document_and_window_mut_for(
+        &mut self,
+        window_id: crate::window::WindowId,
+    ) -> (&mut Document, &mut crate::window::Window) {
+        let buffer = self.buffer_index_for(window_id);
+        let App {
+            buffers, windows, ..
+        } = self;
+        let window = windows
+            .get_mut(window_id)
+            .expect("window_id always points at an existing window");
+        (&mut buffers[buffer].document, window)
     }
 
     /// Destacador de sintaxe do buffer ativo (docs/decisions/0010) —
     /// `ui::draw_content` lê daqui a cada frame; nunca sabe de
     /// `Document::take_pending_changes` (ver `sync_highlighters`).
     pub fn highlighter(&self) -> &nas_syntax::Highlighter {
-        &self.buffers[self.active].highlighter
+        self.highlighter_for_window(self.active_window)
+    }
+
+    /// `window_id`'s own highlighter (really: its buffer's — the
+    /// highlighter lives on `Buffer`, shared by every window on it,
+    /// per docs/decisions/0015-janelas.md §1) — used by `ui::draw` to
+    /// render every window, not just the active one.
+    pub fn highlighter_for_window(
+        &self,
+        window_id: crate::window::WindowId,
+    ) -> &nas_syntax::Highlighter {
+        &self.buffers[self.buffer_index_for(window_id)].highlighter
     }
 
     /// Drena as edições pendentes de **todo** buffer, não só o ativo
@@ -845,8 +1099,75 @@ impl App {
         }
     }
 
+    /// Maps every window on `buffer`'s cursor through `change`,
+    /// except `skip` (if given) — the window, if any, whose cursor
+    /// was already updated directly by whichever code produced
+    /// `change` (docs/decisions/0015-janelas.md §1: skip the window
+    /// that performed the edit — e.g. `apply_action`'s
+    /// `document_and_cursor_mut()` path already moved it forward
+    /// through what it just typed; applying `after_change` to it too
+    /// would double-move it). Called explicitly, right after an edit,
+    /// by every call site that produces a bounded (non-whole-buffer)
+    /// `TextChange` — a whole-buffer swap (`reload`, restoring a
+    /// checkpoint) uses `clamp_windows_on_buffer` instead, since
+    /// diff-shaped mapping doesn't fit a full replace (see its own
+    /// doc comment).
+    fn propagate_change(
+        &mut self,
+        buffer: usize,
+        change: &nas_editor::TextChange,
+        skip: Option<crate::window::WindowId>,
+    ) {
+        for (id, window) in self.windows.iter_mut() {
+            if window.buffer != buffer || Some(id) == skip {
+                continue;
+            }
+            window.cursor = window.cursor.after_change(change);
+        }
+    }
+
+    /// `propagate_change` for an edit the *active* window just
+    /// performed on its own buffer — the common case (every
+    /// interactive edit in `apply_action`).
+    fn propagate_active_edit(&mut self, change: &nas_editor::TextChange) {
+        let buffer = self.active_buffer_index();
+        let active_window = self.active_window;
+        self.propagate_change(buffer, change, Some(active_window));
+    }
+
+    /// Clamps every window showing `buffer` to the document's current
+    /// length — the right fix-up after a whole-buffer swap
+    /// (`reload`, external-change auto-reload) rather than
+    /// `Cursor::after_change`: those replace the *entire* content in
+    /// one shot (`from: 0, to: <old length>`), so a diff-shaped
+    /// mapping would collapse every cursor that wasn't at the very
+    /// start/end to position `0` — not what "reload the file" should
+    /// do to a window that wasn't even involved. A simple clamp
+    /// (`position.min(new_length)`) is exactly what the single-window
+    /// code already did before `Cursor` existed as its own type.
+    fn clamp_windows_on_buffer(&mut self, buffer: usize) {
+        let len = self.buffers[buffer].document.len_chars();
+        for (_, window) in self.windows.iter_mut() {
+            if window.buffer != buffer {
+                continue;
+            }
+            window.cursor.position = window.cursor.position.min(len);
+            window.cursor.selection_anchor =
+                window.cursor.selection_anchor.map(|anchor| anchor.min(len));
+        }
+    }
+
     pub fn scroll_left(&self) -> usize {
-        self.buffers[self.active].scroll_left
+        self.scroll_left_for_window(self.active_window)
+    }
+
+    /// `window_id`'s own horizontal scroll — used by `ui::draw` to
+    /// render every window, not just the active one.
+    pub fn scroll_left_for_window(&self, window_id: crate::window::WindowId) -> usize {
+        self.windows
+            .get(window_id)
+            .expect("window_id always points at an existing window")
+            .scroll_left
     }
 
     /// Se a quebra de linha visual vale pro buffer ativo —
@@ -857,7 +1178,15 @@ impl App {
     /// cima, só pra esta sessão. Um buffer somente leitura (revisão,
     /// ADR 0008 §2) nunca quebra — um diff não se beneficia disso.
     pub fn effective_wrap(&self) -> bool {
-        let buffer = &self.buffers[self.active];
+        self.effective_wrap_for_window(self.active_window)
+    }
+
+    /// `effective_wrap`, for the buffer shown by `window_id` — used by
+    /// `ui::draw` so wrapping respects each window's own buffer
+    /// (`wrap_override` lives on `Buffer`, not `Window`), not just the
+    /// active window's (docs/decisions/0015-janelas.md §1/§4).
+    pub fn effective_wrap_for_window(&self, window_id: crate::window::WindowId) -> bool {
+        let buffer = &self.buffers[self.buffer_index_for(window_id)];
         if buffer.read_only {
             return false;
         }
@@ -889,12 +1218,31 @@ impl App {
     /// pra nunca quebrar a mesma linha duas vezes com resultado
     /// diferente no mesmo frame.
     pub fn visible_visual_rows(&self, width: usize, height: usize) -> Vec<crate::wrap::VisualRow> {
-        let buffer = &self.buffers[self.active];
+        self.visible_visual_rows_for_window(self.active_window, width, height)
+    }
+
+    /// `visible_visual_rows`, for an arbitrary window — every visible
+    /// window wraps/scrolls at its own `Rect`'s width/height, not the
+    /// active window's (docs/decisions/0015-janelas.md §4/§6: this is
+    /// still a pure function of `(text, width)`, so showing N windows
+    /// on one buffer costs N cheap calls here, not N re-parses).
+    pub fn visible_visual_rows_for_window(
+        &self,
+        window_id: crate::window::WindowId,
+        width: usize,
+        height: usize,
+    ) -> Vec<crate::wrap::VisualRow> {
+        let buffer = &self.buffers[self.buffer_index_for(window_id)];
+        let scroll = self
+            .windows
+            .get(window_id)
+            .expect("window_id always points at an existing window")
+            .scroll;
         crate::wrap::forward_rows(
             &buffer.document,
-            self.effective_wrap(),
+            self.effective_wrap_for_window(window_id),
             width,
-            buffer.scroll,
+            scroll,
             height,
         )
     }
@@ -1049,7 +1397,7 @@ impl App {
             return;
         };
 
-        let has_selection = self.document().selection_range().is_some();
+        let has_selection = self.document().selection_range(self.cursor()).is_some();
         for action in self.modal.handle_key(nas_key, has_selection) {
             self.apply_action(action);
         }
@@ -1163,6 +1511,13 @@ impl App {
             SystemAction::MessageHistory => self.show_message_history(),
             SystemAction::ReviewOpen => self.open_review(None),
             SystemAction::ReviewOpenPicker => self.open_review_picker(),
+            SystemAction::SplitRight => self.split_right(),
+            SystemAction::SplitBelow => self.split_below(),
+            SystemAction::CloseWindow => self.close_window(),
+            SystemAction::OnlyWindow => self.only_this_window(),
+            SystemAction::EqualizeWindows => self.layout.equalize(),
+            SystemAction::GrowWindow => self.resize_active_window(true),
+            SystemAction::ShrinkWindow => self.resize_active_window(false),
             SystemAction::Quit
             | SystemAction::CloseBuffer
             | SystemAction::Save
@@ -1183,33 +1538,81 @@ impl App {
         }
 
         match action {
-            Action::MoveLeft => self.document_mut().move_left(),
-            Action::MoveRight => self.document_mut().move_right(),
+            Action::MoveLeft => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_left(cursor);
+            }
+            Action::MoveRight => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_right(cursor);
+            }
             Action::MoveUp => self.move_vertical_visual(false),
             Action::MoveDown => self.move_vertical_visual(true),
-            Action::MoveLineStart => self.document_mut().move_to_line_start(),
-            Action::MoveLineEnd => self.document_mut().move_to_line_end(),
-            Action::MoveBufferStart => self.document_mut().move_to_buffer_start(),
-            Action::MoveBufferEnd => self.document_mut().move_to_buffer_end(),
-            Action::MoveWordForward => self.document_mut().move_word_forward(),
-            Action::MoveWordBackward => self.document_mut().move_word_backward(),
-            Action::MoveParagraphForward => self.document_mut().move_paragraph_forward(),
-            Action::MoveParagraphBackward => self.document_mut().move_paragraph_backward(),
+            Action::MoveLineStart => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_to_line_start(cursor);
+            }
+            Action::MoveLineEnd => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_to_line_end(cursor);
+            }
+            Action::MoveBufferStart => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_to_buffer_start(cursor);
+            }
+            Action::MoveBufferEnd => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_to_buffer_end(cursor);
+            }
+            Action::MoveWordForward => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_word_forward(cursor);
+            }
+            Action::MoveWordBackward => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_word_backward(cursor);
+            }
+            Action::MoveParagraphForward => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_paragraph_forward(cursor);
+            }
+            Action::MoveParagraphBackward => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.move_paragraph_backward(cursor);
+            }
             Action::DeleteForward => {
-                let (from, to) = self.document().region_for(RegionObject::CharRight);
+                let (from, to) = self
+                    .document()
+                    .region_for(self.cursor(), RegionObject::CharRight);
                 let removed = self.document().text_in(from, to);
-                self.document_mut().delete_forward();
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.delete_forward(cursor);
+                self.propagate_active_edit(&TextChange {
+                    from,
+                    to,
+                    removed: removed.clone(),
+                    inserted: String::new(),
+                });
                 self.journal_record("delete-forward", from, to, removed, String::new());
             }
             Action::DeleteBackward => {
-                let (from, to) = self.document().region_for(RegionObject::CharLeft);
+                let (from, to) = self
+                    .document()
+                    .region_for(self.cursor(), RegionObject::CharLeft);
                 let removed = self.document().text_in(from, to);
-                self.document_mut().delete_backward();
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.delete_backward(cursor);
+                self.propagate_active_edit(&TextChange {
+                    from,
+                    to,
+                    removed: removed.clone(),
+                    inserted: String::new(),
+                });
                 self.journal_record("delete-backward", from, to, removed, String::new());
             }
             Action::Undo => self.undo(),
             Action::InsertChar(c) => {
-                let from = self.document().cursor_offset();
+                let from = self.cursor().position;
                 if c == '\t' && self.config.indent_with_spaces {
                     // ADR 0007-configuracao-em-camadas.md, Parte 2:
                     // `tab_width`/`indent_with_spaces` parametrizam o
@@ -1221,22 +1624,43 @@ impl App {
                     // (revisão do PR #25); `insert_char` repetido N
                     // vezes faria N transações.
                     let spaces = " ".repeat(self.config.tab_width);
-                    self.document_mut().replace_region(from, from, &spaces);
-                    self.document_mut()
-                        .set_cursor(from + spaces.chars().count());
+                    let count = spaces.chars().count();
+                    let (doc, cursor) = self.document_and_cursor_mut();
+                    doc.replace_region(cursor, from, from, &spaces);
+                    doc.set_cursor(cursor, from + count);
+                    self.propagate_active_edit(&TextChange {
+                        from,
+                        to: from,
+                        removed: String::new(),
+                        inserted: spaces.clone(),
+                    });
                     self.journal_record("insert", from, from, String::new(), spaces);
                 } else {
-                    self.document_mut().insert_char(c);
+                    let (doc, cursor) = self.document_and_cursor_mut();
+                    doc.insert_char(cursor, c);
+                    self.propagate_active_edit(&TextChange {
+                        from,
+                        to: from,
+                        removed: String::new(),
+                        inserted: c.to_string(),
+                    });
                     self.journal_record("insert", from, from, String::new(), c.to_string());
                 }
             }
             Action::InsertNewline => {
-                let from = self.document().cursor_offset();
-                self.document_mut().insert_newline();
+                let from = self.cursor().position;
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.insert_newline(cursor);
+                self.propagate_active_edit(&TextChange {
+                    from,
+                    to: from,
+                    removed: String::new(),
+                    inserted: "\n".to_string(),
+                });
                 self.journal_record("insert", from, from, String::new(), "\n".to_string());
             }
             Action::PromptSearch => {
-                let origin = self.document().cursor_offset();
+                let origin = self.cursor().position;
                 self.prompt = Some(Prompt {
                     kind: PromptKind::Search,
                     input: String::new(),
@@ -1246,14 +1670,23 @@ impl App {
             Action::PromptGotoLine => self.open_prompt(PromptKind::GotoLine),
             Action::OpenCommandPalette => self.open_command_palette(),
             Action::OpenCommandLine => self.open_command_line(),
-            Action::StartSelection => self.document_mut().start_selection(),
-            Action::SelectAll => self.document_mut().select_all(),
+            Action::StartSelection => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.start_selection(cursor);
+            }
+            Action::SelectAll => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.select_all(cursor);
+            }
             Action::Copy => self.copy(),
             Action::Cut => self.cut(),
             Action::DeleteSelection => self.delete_selection_action(),
             Action::Paste => self.pending_paste = true,
             Action::VerbObject(verb, object) => self.apply_verb_object(verb, object),
-            Action::ClearSelection => self.document_mut().clear_selection(),
+            Action::ClearSelection => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.clear_selection(cursor);
+            }
             Action::ReviewAccept => self.review_accept(),
             Action::ReviewReject => self.review_reject(),
             Action::ReviewNextHunk => self.review_move_hunk(1),
@@ -1266,6 +1699,10 @@ impl App {
             }
             Action::GotoHunk => self.review_goto(),
             Action::ToggleWrap => self.toggle_wrap(),
+            Action::FocusWindowLeft => self.focus_window(crate::window::Direction::Left),
+            Action::FocusWindowRight => self.focus_window(crate::window::Direction::Right),
+            Action::FocusWindowDown => self.focus_window(crate::window::Direction::Down),
+            Action::FocusWindowUp => self.focus_window(crate::window::Direction::Up),
         }
     }
 
@@ -1276,7 +1713,8 @@ impl App {
     /// não ter feito nada numa linha curta que já cabia na tela.
     fn toggle_wrap(&mut self) {
         let was_wrapped = self.effective_wrap();
-        self.buffers[self.active].wrap_override = Some(!was_wrapped);
+        let index = self.active_buffer_index();
+        self.buffers[index].wrap_override = Some(!was_wrapped);
         let message = if was_wrapped {
             "Quebra de linha desligada neste buffer."
         } else {
@@ -1302,18 +1740,16 @@ impl App {
             return;
         }
         let wrap = self.effective_wrap();
-        let buffer = &mut self.buffers[self.active];
+        let (doc, cursor) = self.document_and_cursor_mut();
 
-        let position = buffer.document.cursor_position();
-        let cursor_global = buffer.document.cursor_offset();
-        let line_start = buffer.document.line_start_offset(position.line);
+        let position = doc.cursor_position(cursor);
+        let cursor_global = cursor.position;
+        let line_start = doc.line_start_offset(position.line);
         let local_char = cursor_global - line_start;
-        let segments = crate::wrap::segments_for_line(&buffer.document, wrap, width, position.line);
+        let segments = crate::wrap::segments_for_line(doc, wrap, width, position.line);
         let cur_idx = crate::wrap::segment_index_for_char(&segments, local_char);
         let seg = segments[cur_idx];
-        let local_visual = buffer
-            .document
-            .visual_width_between(line_start + seg.start_char, cursor_global);
+        let local_visual = doc.visual_width_between(line_start + seg.start_char, cursor_global);
         let screen_col = crate::wrap::screen_column(&seg, local_visual);
 
         let (target_line, target_seg) = if forward {
@@ -1321,34 +1757,25 @@ impl App {
                 line: position.line,
                 sub: cur_idx,
             };
-            let rows = crate::wrap::forward_rows(&buffer.document, wrap, width, anchor, height + 1);
+            let rows = crate::wrap::forward_rows(doc, wrap, width, anchor, height + 1);
             match rows.last() {
                 Some(row) => (row.logical_line, row.segment),
                 None => (position.line, seg),
             }
         } else {
-            let back = crate::wrap::backward_anchor(
-                &buffer.document,
-                wrap,
-                width,
-                position.line,
-                cur_idx,
-                height + 1,
-            );
-            let target_segments =
-                crate::wrap::segments_for_line(&buffer.document, wrap, width, back.line);
+            let back =
+                crate::wrap::backward_anchor(doc, wrap, width, position.line, cur_idx, height + 1);
+            let target_segments = crate::wrap::segments_for_line(doc, wrap, width, back.line);
             let idx = back.sub.min(target_segments.len() - 1);
             (back.line, target_segments[idx])
         };
 
         let target_local = crate::wrap::local_column(&target_seg, screen_col);
-        let target_line_start = buffer.document.line_start_offset(target_line);
+        let target_line_start = doc.line_start_offset(target_line);
         let from = target_line_start + target_seg.start_char;
         let to = target_line_start + target_seg.end_char;
-        let offset = buffer
-            .document
-            .char_offset_for_visual_column(from, to, target_local);
-        buffer.document.set_cursor(offset);
+        let offset = doc.char_offset_for_visual_column(from, to, target_local);
+        doc.set_cursor(cursor, offset);
     }
 
     /// `Action::MoveUp`/`MoveDown` — com a quebra ligada
@@ -1359,26 +1786,25 @@ impl App {
     /// idêntico ao comportamento de antes desta etapa.
     fn move_vertical_visual(&mut self, forward: bool) {
         if !self.effective_wrap() {
+            let (doc, cursor) = self.document_and_cursor_mut();
             if forward {
-                self.document_mut().move_down();
+                doc.move_down(cursor);
             } else {
-                self.document_mut().move_up();
+                doc.move_up(cursor);
             }
             return;
         }
 
         let (width, _) = self.last_viewport;
-        let buffer = &mut self.buffers[self.active];
-        let position = buffer.document.cursor_position();
-        let cursor_global = buffer.document.cursor_offset();
-        let line_start = buffer.document.line_start_offset(position.line);
+        let (doc, cursor) = self.document_and_cursor_mut();
+        let position = doc.cursor_position(cursor);
+        let cursor_global = cursor.position;
+        let line_start = doc.line_start_offset(position.line);
         let local_char = cursor_global - line_start;
-        let segments = crate::wrap::segments_for_line(&buffer.document, true, width, position.line);
+        let segments = crate::wrap::segments_for_line(doc, true, width, position.line);
         let seg_idx = crate::wrap::segment_index_for_char(&segments, local_char);
         let seg = segments[seg_idx];
-        let local_visual = buffer
-            .document
-            .visual_width_between(line_start + seg.start_char, cursor_global);
+        let local_visual = doc.visual_width_between(line_start + seg.start_char, cursor_global);
         let screen_col = crate::wrap::screen_column(&seg, local_visual);
 
         let target_seg_idx = if forward {
@@ -1392,17 +1818,15 @@ impl App {
             let target_local = crate::wrap::local_column(&target, screen_col);
             let from = line_start + target.start_char;
             let to = line_start + target.end_char;
-            let offset = buffer
-                .document
-                .char_offset_for_visual_column(from, to, target_local);
-            buffer.document.set_cursor(offset);
+            let offset = doc.char_offset_for_visual_column(from, to, target_local);
+            doc.set_cursor(cursor, offset);
             return;
         }
 
         // Já estava no primeiro/último segmento desta linha lógica —
         // tenta a linha vizinha, como `Document::move_up`/`move_down`
         // fariam (sem efeito se já for a primeira/última do arquivo).
-        let total_lines = buffer.document.len_lines();
+        let total_lines = doc.len_lines();
         let target_line = if forward {
             if position.line + 1 >= total_lines {
                 return;
@@ -1415,8 +1839,7 @@ impl App {
             position.line - 1
         };
 
-        let target_segments =
-            crate::wrap::segments_for_line(&buffer.document, true, width, target_line);
+        let target_segments = crate::wrap::segments_for_line(doc, true, width, target_line);
         let target_seg = if forward {
             target_segments[0]
         } else {
@@ -1425,13 +1848,11 @@ impl App {
                 .expect("wrap_line nunca devolve vazio")
         };
         let target_local = crate::wrap::local_column(&target_seg, screen_col);
-        let target_line_start = buffer.document.line_start_offset(target_line);
+        let target_line_start = doc.line_start_offset(target_line);
         let from = target_line_start + target_seg.start_char;
         let to = target_line_start + target_seg.end_char;
-        let offset = buffer
-            .document
-            .char_offset_for_visual_column(from, to, target_local);
-        buffer.document.set_cursor(offset);
+        let offset = doc.char_offset_for_visual_column(from, to, target_local);
+        doc.set_cursor(cursor, offset);
     }
 
     fn open_prompt(&mut self, kind: PromptKind) {
@@ -1825,7 +2246,7 @@ impl App {
         if !is_search {
             self.command_line_search_origin = None;
         } else if self.command_line_search_origin.is_none() {
-            self.command_line_search_origin = Some(self.document().cursor_offset());
+            self.command_line_search_origin = Some(self.cursor().position);
         }
     }
 
@@ -1846,7 +2267,8 @@ impl App {
             return;
         };
         if let Some(pos) = self.document().find_from(origin, &query) {
-            self.document_mut().set_cursor(pos);
+            let (doc, cursor) = self.document_and_cursor_mut();
+            doc.set_cursor(cursor, pos);
         }
     }
 
@@ -2020,14 +2442,23 @@ impl App {
         }
 
         let region = to_region_object(object);
-        let (from, to) = self.document().region_for(region);
+        let (from, to) = self.document().region_for(self.cursor(), region);
         match verb {
             Verb::Copy => {
                 let text = self.document().text_in(from, to);
                 self.write_clipboard_if_nonempty(text);
             }
             Verb::Delete | Verb::Cut => {
-                let text = self.document_mut().delete_region(from, to);
+                let text = {
+                    let (doc, cursor) = self.document_and_cursor_mut();
+                    doc.delete_region(cursor, from, to)
+                };
+                self.propagate_active_edit(&TextChange {
+                    from,
+                    to,
+                    removed: text.clone(),
+                    inserted: String::new(),
+                });
                 let command = format!("{}:{}", verb.command_name(), object.command_name());
                 self.journal_record(&command, from, to, text.clone(), String::new());
                 self.write_clipboard_if_nonempty(text);
@@ -2133,26 +2564,38 @@ impl App {
         if !std::mem::take(&mut self.pending_paste) {
             return;
         }
-        if self.document().selection_range().is_some() {
-            self.document_mut().delete_selection();
+        if self.document().selection_range(self.cursor()).is_some() {
+            let (doc, cursor) = self.document_and_cursor_mut();
+            doc.delete_selection(cursor);
         }
         let text = self.clipboard.clone();
         self.paste_text(&text);
     }
 
     fn copy(&mut self) {
-        if let Some(text) = self.document().selected_text() {
+        if let Some(text) = self.document().selected_text(self.cursor()) {
             self.write_clipboard_if_nonempty(text);
         }
-        self.document_mut().clear_selection();
+        let (doc, cursor) = self.document_and_cursor_mut();
+        doc.clear_selection(cursor);
     }
 
     fn cut(&mut self) {
-        let Some((from, to)) = self.document().selection_range() else {
+        let Some((from, to)) = self.document().selection_range(self.cursor()) else {
             return;
         };
-        let text = self.document().selected_text().unwrap_or_default();
-        self.document_mut().delete_selection();
+        let text = self
+            .document()
+            .selected_text(self.cursor())
+            .unwrap_or_default();
+        let (doc, cursor) = self.document_and_cursor_mut();
+        doc.delete_selection(cursor);
+        self.propagate_active_edit(&TextChange {
+            from,
+            to,
+            removed: text.clone(),
+            inserted: String::new(),
+        });
         self.journal_record("cut", from, to, text.clone(), String::new());
         self.write_clipboard_if_nonempty(text);
     }
@@ -2160,11 +2603,21 @@ impl App {
     /// Apaga a seleção agora, sem tocar na área de transferência — `d`
     /// com uma seleção ativa (docs/keys.md §4.2).
     fn delete_selection_action(&mut self) {
-        let Some((from, to)) = self.document().selection_range() else {
+        let Some((from, to)) = self.document().selection_range(self.cursor()) else {
             return;
         };
-        let removed = self.document().selected_text().unwrap_or_default();
-        self.document_mut().delete_selection();
+        let removed = self
+            .document()
+            .selected_text(self.cursor())
+            .unwrap_or_default();
+        let (doc, cursor) = self.document_and_cursor_mut();
+        doc.delete_selection(cursor);
+        self.propagate_active_edit(&TextChange {
+            from,
+            to,
+            removed: removed.clone(),
+            inserted: String::new(),
+        });
         self.journal_record("delete", from, to, removed, String::new());
     }
 
@@ -2176,24 +2629,33 @@ impl App {
     fn paste_text(&mut self, text: &str) {
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
-            let from = self.document().cursor_offset();
+            let from = self.cursor().position;
             let inserted = match c {
                 '\n' => {
-                    self.document_mut().insert_newline();
+                    let (doc, cursor) = self.document_and_cursor_mut();
+                    doc.insert_newline(cursor);
                     "\n".to_string()
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
-                    self.document_mut().insert_newline();
+                    let (doc, cursor) = self.document_and_cursor_mut();
+                    doc.insert_newline(cursor);
                     "\n".to_string()
                 }
                 _ => {
-                    self.document_mut().insert_char(c);
+                    let (doc, cursor) = self.document_and_cursor_mut();
+                    doc.insert_char(cursor, c);
                     c.to_string()
                 }
             };
+            self.propagate_active_edit(&TextChange {
+                from,
+                to: from,
+                removed: String::new(),
+                inserted: inserted.clone(),
+            });
             self.journal_record("paste", from, from, String::new(), inserted);
         }
     }
@@ -2220,8 +2682,9 @@ impl App {
             }
             return;
         }
-        if self.document().selection_range().is_some() {
-            self.document_mut().delete_selection();
+        if self.document().selection_range(self.cursor()).is_some() {
+            let (doc, cursor) = self.document_and_cursor_mut();
+            doc.delete_selection(cursor);
         }
         self.paste_text(&text);
     }
@@ -2265,7 +2728,8 @@ impl App {
         };
         let query = prompt.input.clone();
         if let Some(pos) = self.document().find_from(origin, &query) {
-            self.document_mut().set_cursor(pos);
+            let (doc, cursor) = self.document_and_cursor_mut();
+            doc.set_cursor(cursor, pos);
         }
     }
 
@@ -2290,7 +2754,8 @@ impl App {
             return;
         };
         if let Some(origin) = prompt.search_origin {
-            self.document_mut().set_cursor(origin);
+            let (doc, cursor) = self.document_and_cursor_mut();
+            doc.set_cursor(cursor, origin);
         }
     }
 
@@ -2306,7 +2771,7 @@ impl App {
         let resolved = expand_path(path);
 
         if let Some(index) = self.find_buffer_by_path(&resolved) {
-            self.active = index;
+            self.set_active_buffer_index(index);
             self.check_external_change_active();
             self.bump_recent_file(&resolved);
             return;
@@ -2321,7 +2786,7 @@ impl App {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| resolved.display().to_string());
         if let Some(index) = self.find_buffer_by_key(&key) {
-            self.active = index;
+            self.set_active_buffer_index(index);
             self.check_external_change_active();
             self.bump_recent_file(&resolved);
             return;
@@ -2330,7 +2795,7 @@ impl App {
         match Document::open(&resolved) {
             Ok(document) => {
                 self.buffers.push(Buffer::new(document));
-                self.active = self.buffers.len() - 1;
+                self.set_active_buffer_index(self.buffers.len() - 1);
                 self.bump_recent_file(&resolved);
             }
             Err(OpenError::NotUtf8) => {
@@ -2496,7 +2961,7 @@ impl App {
             .position(|b| buffer_name(&b.document).contains(query))
         {
             Some(index) => {
-                self.active = index;
+                self.set_active_buffer_index(index);
                 self.check_external_change_active();
             }
             None => {
@@ -2507,7 +2972,10 @@ impl App {
 
     fn goto_line(&mut self, input: &str) {
         match input.trim().parse::<usize>() {
-            Ok(line) if line >= 1 => self.document_mut().goto_line(line),
+            Ok(line) if line >= 1 => {
+                let (doc, cursor) = self.document_and_cursor_mut();
+                doc.goto_line(cursor, line);
+            }
             _ => self.set_status_message("Número de linha inválido.".to_string()),
         }
     }
@@ -2528,12 +2996,35 @@ impl App {
         self.close_confirm_pending = false;
         self.status_message = None;
 
-        self.buffers.remove(self.active);
+        // Closing a buffer shown in more than one window (docs/
+        // decisions/0015-janelas.md §1): every window pointing at
+        // `removed` falls back to the last remaining buffer (the
+        // most recently opened one — `open_file` always pushes new
+        // buffers at the end), same as the single-window case always
+        // did when it closed its only buffer; every window pointing
+        // *past* `removed` shifts its index down by one, since
+        // `Vec::remove` shifts the whole tail.
+        let removed = self.active_buffer_index();
+        self.buffers.remove(removed);
         if self.buffers.is_empty() {
             self.buffers.push(Buffer::new(Document::empty()));
-            self.active = 0;
-        } else if self.active >= self.buffers.len() {
-            self.active = self.buffers.len() - 1;
+        }
+        let fallback = self.buffers.len() - 1;
+        let fallback_view = {
+            let b = &self.buffers[fallback];
+            (b.last_cursor, b.last_scroll, b.last_scroll_left)
+        };
+        let window_ids: Vec<_> = self.windows.iter_mut().map(|(id, _)| id).collect();
+        for id in window_ids {
+            let Some(window) = self.windows.get_mut(id) else {
+                continue;
+            };
+            if window.buffer == removed {
+                window.buffer = fallback;
+                (window.cursor, window.scroll, window.scroll_left) = fallback_view;
+            } else if window.buffer > removed {
+                window.buffer -= 1;
+            }
         }
         self.check_external_change_active();
         self.flush_history();
@@ -2542,30 +3033,48 @@ impl App {
     /// Ajusta a rolagem do buffer ativo para que o cursor fique visível
     /// numa área de `width` x `height` células.
     pub fn ensure_cursor_visible(&mut self, width: usize, height: usize) {
-        self.last_viewport = (width, height);
-        let wrap = self.effective_wrap();
-        let buffer = &mut self.buffers[self.active];
+        self.ensure_cursor_visible_for_window(self.active_window, width, height);
+    }
+
+    /// `ensure_cursor_visible`, for an arbitrary window — every
+    /// visible window must stay scrolled to its own cursor every
+    /// frame, not just the active one (docs/decisions/0015-janelas.md
+    /// §4); only updates `last_viewport` for the active window, since
+    /// that field exists purely so keyboard-driven movement (Page
+    /// Up/Down, visual-line Up/Down) on the active window knows its
+    /// own last-drawn size without waiting for the next frame.
+    pub fn ensure_cursor_visible_for_window(
+        &mut self,
+        window_id: crate::window::WindowId,
+        width: usize,
+        height: usize,
+    ) {
+        if window_id == self.active_window {
+            self.last_viewport = (width, height);
+        }
+        let wrap = self.effective_wrap_for_window(window_id);
+        let (document, window) = self.document_and_window_mut_for(window_id);
 
         if !wrap {
-            let position = buffer.document.cursor_position();
-            let visual_column = buffer.document.cursor_visual_column();
+            let position = document.cursor_position(&window.cursor);
+            let visual_column = document.cursor_visual_column(&window.cursor);
 
-            if position.line < buffer.scroll.line {
-                buffer.scroll = crate::wrap::ScrollAnchor {
+            if position.line < window.scroll.line {
+                window.scroll = crate::wrap::ScrollAnchor {
                     line: position.line,
                     sub: 0,
                 };
-            } else if position.line >= buffer.scroll.line + height {
-                buffer.scroll = crate::wrap::ScrollAnchor {
+            } else if position.line >= window.scroll.line + height {
+                window.scroll = crate::wrap::ScrollAnchor {
                     line: position.line + 1 - height,
                     sub: 0,
                 };
             }
 
-            if visual_column < buffer.scroll_left {
-                buffer.scroll_left = visual_column;
-            } else if width > 0 && visual_column >= buffer.scroll_left + width {
-                buffer.scroll_left = visual_column + 1 - width;
+            if visual_column < window.scroll_left {
+                window.scroll_left = visual_column;
+            } else if width > 0 && visual_column >= window.scroll_left + width {
+                window.scroll_left = visual_column + 1 - width;
             }
             return;
         }
@@ -2573,19 +3082,18 @@ impl App {
         // Com a quebra ligada, nunca rola pro lado — a própria
         // quebra evita que uma linha precise disso (item 5 do
         // roadmap da etapa 0011-quebra-de-linha).
-        buffer.scroll_left = 0;
+        window.scroll_left = 0;
 
-        let position = buffer.document.cursor_position();
-        let cursor_global = buffer.document.cursor_offset();
-        let line_start = buffer.document.line_start_offset(position.line);
+        let position = document.cursor_position(&window.cursor);
+        let cursor_global = window.cursor.position;
+        let line_start = document.line_start_offset(position.line);
         let local_char = cursor_global - line_start;
-        let segments = crate::wrap::segments_for_line(&buffer.document, true, width, position.line);
+        let segments = crate::wrap::segments_for_line(document, true, width, position.line);
         let cursor_sub = crate::wrap::segment_index_for_char(&segments, local_char);
 
-        let anchor_start =
-            crate::wrap::anchor_start_offset(&buffer.document, true, width, buffer.scroll);
+        let anchor_start = crate::wrap::anchor_start_offset(document, true, width, window.scroll);
         if cursor_global < anchor_start {
-            buffer.scroll = crate::wrap::ScrollAnchor {
+            window.scroll = crate::wrap::ScrollAnchor {
                 line: position.line,
                 sub: cursor_sub,
             };
@@ -2600,14 +3108,13 @@ impl App {
         // uma edição que encurtou o documento) — o mesmo caminho de
         // "não visível" resolve.
         let cursor_row_start = segments[cursor_sub].start_char;
-        let visible =
-            crate::wrap::forward_rows(&buffer.document, true, width, buffer.scroll, height);
+        let visible = crate::wrap::forward_rows(document, true, width, window.scroll, height);
         let already_visible = visible.iter().any(|row| {
             row.logical_line == position.line && row.segment.start_char == cursor_row_start
         });
         if !already_visible {
-            buffer.scroll = crate::wrap::backward_anchor(
-                &buffer.document,
+            window.scroll = crate::wrap::backward_anchor(
+                document,
                 true,
                 width,
                 position.line,
@@ -2650,7 +3157,7 @@ impl App {
         self.quit_confirm_pending = false;
         self.close_confirm_pending = false;
 
-        if self.buffers[self.active].read_only {
+        if self.buffers[self.active_buffer_index()].read_only {
             self.set_status_message("Buffer somente leitura.".to_string());
             return;
         }
@@ -2687,7 +3194,7 @@ impl App {
         self.quit_confirm_pending = false;
         self.close_confirm_pending = false;
 
-        if self.buffers[self.active].read_only {
+        if self.buffers[self.active_buffer_index()].read_only {
             self.set_status_message("Buffer somente leitura.".to_string());
             return;
         }
@@ -2704,8 +3211,10 @@ impl App {
         self.external_overwrite_confirm_pending = false;
 
         let file = history_key(self.document());
+        let buffer = self.active_buffer_index();
         match self.document_mut().reload() {
             Ok(Some(change)) => {
+                self.clamp_windows_on_buffer(buffer);
                 self.journal_record_for(
                     file,
                     "reload",
@@ -2725,7 +3234,8 @@ impl App {
     /// explicitamente antes de salvar (docs/decisions/0005 §1), além
     /// da conferência geral de `check_external_changes`.
     fn check_external_change_active(&mut self) {
-        if let Some(message) = self.check_external_change_at(self.active) {
+        let index = self.active_buffer_index();
+        if let Some(message) = self.check_external_change_at(index) {
             self.set_status_message(message);
         }
     }
@@ -2778,9 +3288,12 @@ impl App {
         // memória com o que `check_external_change` já confirmou que
         // o disco tem.
         match self.buffers[index].document.reload() {
-            Ok(_) => Some(format!(
-                "{file} mudou no disco e foi recarregado automaticamente"
-            )),
+            Ok(_) => {
+                self.clamp_windows_on_buffer(index);
+                Some(format!(
+                    "{file} mudou no disco e foi recarregado automaticamente"
+                ))
+            }
             Err(err) => Some(format!(
                 "{file} mudou no disco, mas não foi possível recarregar: {err}"
             )),
@@ -2845,14 +3358,18 @@ impl App {
     }
 
     fn undo(&mut self) {
-        match self.document_mut().undo() {
-            Some(change) => self.journal_record(
-                "undo",
-                change.from,
-                change.to,
-                change.removed,
-                change.inserted,
-            ),
+        let (doc, cursor) = self.document_and_cursor_mut();
+        match doc.undo(cursor) {
+            Some(change) => {
+                self.propagate_active_edit(&change);
+                self.journal_record(
+                    "undo",
+                    change.from,
+                    change.to,
+                    change.removed,
+                    change.inserted,
+                );
+            }
             None => self.set_status_message("Nada para desfazer.".to_string()),
         }
     }
@@ -3077,12 +3594,13 @@ impl App {
             .count();
 
         let mut document = Document::empty();
-        document.replace_all(&text);
-        document.set_cursor(0);
+        let mut scratch = nas_editor::Cursor::at_start();
+        document.replace_all(&mut scratch, &text);
+        document.set_cursor(&mut scratch, 0);
         self.buffers.push(Buffer::new_read_only(document));
         let buffer_index = self.buffers.len() - 1;
-        let previous_active = self.active;
-        self.active = buffer_index;
+        let previous_active = self.active_buffer_index();
+        self.set_active_buffer_index(buffer_index);
 
         let journal_stat = journal_stat(&history_dir);
         self.review = Some(ReviewSession {
@@ -3378,7 +3896,6 @@ impl App {
         session.rejected = rejected;
         session.journal_stat = journal_stat(&history_dir);
         let buffer_index = session.buffer_index;
-        self.buffers[buffer_index].document.replace_all(&text);
 
         let restore_idx = preserve_cursor
             .then(|| {
@@ -3389,14 +3906,32 @@ impl App {
             .flatten()
             .filter(|_| !session.hunks.is_empty())
             .map(|idx| idx.min(session.hunks.len() - 1));
-        let offset = match restore_idx {
-            Some(idx) => {
-                let line = session.hunks[idx].header_line;
-                self.buffers[buffer_index].document.line_start_offset(line)
-            }
+        let header_line = restore_idx.map(|idx| session.hunks[idx].header_line);
+        // `session` isn't read again below — the rest only needs
+        // `buffer_index`/`header_line`, already copied out, so
+        // `self.buffers`/`self.windows` (disjoint fields from
+        // `self.review`) can be reached directly.
+
+        // The buffer's own cursor result doesn't matter here — it's
+        // a throwaway: the real window cursor is set explicitly right
+        // below, from `header_line`, same as `rebuild_review` always
+        // did ("o cursor volta ao topo") or restoring the preserved
+        // hunk (`check_review_live_update`).
+        let mut scratch = nas_editor::Cursor::at_start();
+        self.buffers[buffer_index]
+            .document
+            .replace_all(&mut scratch, &text);
+
+        let offset = match header_line {
+            Some(line) => self.buffers[buffer_index].document.line_start_offset(line),
             None => 0,
         };
-        self.buffers[buffer_index].document.set_cursor(offset);
+        let active_window = self.active_window;
+        if let Some(window) = self.windows.get_mut(active_window) {
+            self.buffers[buffer_index]
+                .document
+                .set_cursor(&mut window.cursor, offset);
+        }
     }
 
     /// Enquanto a revisão está aberta, confere se o histórico do
@@ -3441,7 +3976,7 @@ impl App {
     /// O trecho sob o cursor na revisão, se houver um.
     fn current_review_hunk(&self) -> Option<usize> {
         let session = self.review.as_ref()?;
-        let cursor_line = self.document().cursor_position().line;
+        let cursor_line = self.document().cursor_position(self.cursor()).line;
         session
             .hunks
             .iter()
@@ -3541,9 +4076,19 @@ impl App {
                 }
             },
         };
-        let change = self.buffers[buffer_index]
-            .document
-            .replace_region(from, to, &hunk.before);
+        let change = {
+            let mut scratch = nas_editor::Cursor::at_start();
+            self.buffers[buffer_index]
+                .document
+                .replace_region(&mut scratch, from, to, &hunk.before)
+        };
+        // A bounded edit (not a whole-buffer swap) on a background
+        // buffer — no real window's cursor was touched directly
+        // (unlike an interactive edit), so every window on it,
+        // including the active one if it happens to show this file,
+        // needs the generic mapping (docs/decisions/0015-janelas.md
+        // §1).
+        self.propagate_change(buffer_index, &change, None);
         if !already_open && let Err(err) = self.buffers[buffer_index].document.save() {
             self.set_status_message(format!("Erro ao gravar '{}': {err}", hunk.file));
             return;
@@ -3604,9 +4149,16 @@ impl App {
                 }
             },
         };
-        let change = self.buffers[buffer_index]
-            .document
-            .replace_all(&hunk.before);
+        let change = {
+            let mut scratch = nas_editor::Cursor::at_start();
+            self.buffers[buffer_index]
+                .document
+                .replace_all(&mut scratch, &hunk.before)
+        };
+        // Whole-buffer swap (recreating a removed file) — clamp every
+        // window on it rather than `propagate_change`/`after_change`,
+        // same reasoning as `clamp_windows_on_buffer`'s doc comment.
+        self.clamp_windows_on_buffer(buffer_index);
         if !already_open && let Err(err) = self.buffers[buffer_index].document.save() {
             self.set_status_message(format!("Erro ao gravar '{}': {err}", hunk.file));
             return;
@@ -3660,7 +4212,8 @@ impl App {
         let line = session.hunks[idx].after_start_line;
         self.close_review();
         self.open_file(&file);
-        self.document_mut().goto_line(line);
+        let (doc, cursor) = self.document_and_cursor_mut();
+        doc.goto_line(cursor, line);
     }
 
     /// O índice do primeiro trecho de cada arquivo tocado, na ordem
@@ -3689,7 +4242,7 @@ impl App {
         if session.hunks.is_empty() {
             return None;
         }
-        let cursor_line = self.document().cursor_position().line;
+        let cursor_line = self.document().cursor_position(self.cursor()).line;
         let mut best = 0;
         for (i, hunk) in session.hunks.iter().enumerate() {
             if hunk.header_line <= cursor_line {
@@ -3711,7 +4264,8 @@ impl App {
         let target = (current + delta).rem_euclid(len as isize) as usize;
         let line = self.review.as_ref().unwrap().hunks[target].header_line;
         let offset = self.document().line_start_offset(line);
-        self.document_mut().set_cursor(offset);
+        let (doc, cursor) = self.document_and_cursor_mut();
+        doc.set_cursor(cursor, offset);
     }
 
     /// `H k`/`H l`: próximo/anterior arquivo, dando a volta nas
@@ -3731,7 +4285,8 @@ impl App {
         let target_hunk = starts[target_group];
         let line = self.review.as_ref().unwrap().hunks[target_hunk].header_line;
         let offset = self.document().line_start_offset(line);
-        self.document_mut().set_cursor(offset);
+        let (doc, cursor) = self.document_and_cursor_mut();
+        doc.set_cursor(cursor, offset);
     }
 
     /// Sai da revisão: registra o fim da sessão (`reviews_log.jsonl`,
@@ -3762,10 +4317,25 @@ impl App {
         }
         if session.buffer_index < self.buffers.len() {
             self.buffers.remove(session.buffer_index);
+            // Same index-shift reasoning as `close_buffer` — removing
+            // a buffer shifts every later index down by one.
+            // `session.previous_active` was always captured *before*
+            // the review buffer was pushed (`open_review` pushes it
+            // last), so it's always less than `session.buffer_index`
+            // and never needs shifting itself.
+            let fallback = self.buffers.len().saturating_sub(1);
+            for (_, window) in self.windows.iter_mut() {
+                if window.buffer == session.buffer_index {
+                    window.buffer = fallback;
+                } else if window.buffer > session.buffer_index {
+                    window.buffer -= 1;
+                }
+            }
         }
-        self.active = session
+        let target = session
             .previous_active
             .min(self.buffers.len().saturating_sub(1));
+        self.set_active_buffer_index(target);
     }
 
     /// `Ctrl+t m`: histórico de mensagens da echo area, num `Overlay`
@@ -3932,7 +4502,15 @@ impl App {
     /// qual arquivo falhou e por quê.
     fn restore_file(&mut self, path: &str, content: &str) -> io::Result<()> {
         if let Some(index) = self.find_buffer_by_key(path) {
-            let change = self.buffers[index].document.replace_all(content);
+            let change = {
+                let mut scratch = nas_editor::Cursor::at_start();
+                self.buffers[index]
+                    .document
+                    .replace_all(&mut scratch, content)
+            };
+            // Whole-buffer swap — clamp every window on it, same
+            // reasoning as `clamp_windows_on_buffer`'s doc comment.
+            self.clamp_windows_on_buffer(index);
             self.buffers[index].document.save()?;
             self.journal_record_for(
                 path.to_string(),
@@ -3945,7 +4523,8 @@ impl App {
             return Ok(());
         }
         let mut doc = Document::open(path)?;
-        let change = doc.replace_all(content);
+        let mut scratch = nas_editor::Cursor::at_start();
+        let change = doc.replace_all(&mut scratch, content);
         doc.save()?;
         self.journal_record_for(
             path.to_string(),
@@ -4497,11 +5076,14 @@ mod tests {
         // cursor como se fosse só 'j' sem o Ctrl.
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         type_text(&mut app, "abc");
-        let position_before = app.document().cursor_position();
+        let position_before = app.document().cursor_position(app.cursor());
 
         app.handle_key(ctrl_key(KeyCode::Char('j')));
 
-        assert_eq!(app.document().cursor_position(), position_before);
+        assert_eq!(
+            app.document().cursor_position(app.cursor()),
+            position_before
+        );
     }
 
     #[test]
@@ -4516,7 +5098,7 @@ mod tests {
         for _ in 0..4 {
             app.handle_key(key(KeyCode::Char(';'))); // move pra posição 4
         }
-        let origin = app.document().cursor_offset();
+        let origin = app.cursor().position;
         assert_eq!(origin, 4);
 
         app.handle_key(key(KeyCode::Char(' '))); // líder
@@ -4527,11 +5109,11 @@ mod tests {
             app.handle_key(key(KeyCode::Char(c)));
         }
         // achou a segunda ocorrência de "ola", a partir da origem
-        assert_eq!(app.document().cursor_offset(), 10);
+        assert_eq!(app.cursor().position, 10);
 
         app.handle_key(key(KeyCode::Esc));
         assert!(app.prompt.is_none());
-        assert_eq!(app.document().cursor_offset(), origin);
+        assert_eq!(app.cursor().position, origin);
     }
 
     #[test]
@@ -4549,7 +5131,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
 
         assert!(app.prompt.is_none());
-        assert_eq!(app.document().cursor_offset(), 4); // "ola " tem 4 chars
+        assert_eq!(app.cursor().position, 4); // "ola " tem 4 chars
     }
 
     #[test]
@@ -4560,14 +5142,17 @@ mod tests {
         type_text(&mut app, "abc");
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
-        let position_before = app.document().cursor_position();
+        let position_before = app.document().cursor_position(app.cursor());
 
         app.handle_key(ctrl_key(KeyCode::Char('o'))); // Ctrl+o: abre o seletor de arquivos
         app.handle_key(key(KeyCode::Char('j')));
         app.handle_key(key(KeyCode::Char('k')));
 
         assert_eq!(app.file_selector.as_ref().unwrap().query, "jk");
-        assert_eq!(app.document().cursor_position(), position_before);
+        assert_eq!(
+            app.document().cursor_position(app.cursor()),
+            position_before
+        );
 
         app.handle_key(key(KeyCode::Esc));
         assert!(app.file_selector.is_none());
@@ -4612,7 +5197,7 @@ mod tests {
         app.handle_key(shift_key(KeyCode::Char(' ')));
         app.handle_key(key(KeyCode::Char('j'))); // 'j' seria mover o cursor no Visual
         assert!(app.palette.is_some());
-        assert_eq!(app.document().cursor_offset(), 0);
+        assert_eq!(app.cursor().position, 0);
     }
 
     #[test]
@@ -4689,7 +5274,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
 
         assert!(app.palette.is_none());
-        assert_eq!(app.document().cursor_position().line, 2);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 2);
     }
 
     #[test]
@@ -5032,7 +5617,7 @@ mod tests {
 
         assert!(app.command_line.is_none());
         assert!(app.palette.is_none());
-        assert_eq!(app.document().cursor_position().line, 2);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 2);
     }
 
     #[test]
@@ -5201,7 +5786,7 @@ mod tests {
 
         assert!(app.file_selector.is_none());
         assert_eq!(app.buffers.len(), 2);
-        assert_eq!(app.active, 1);
+        assert_eq!(app.active_buffer_index(), 1);
         assert_eq!(text(&app), "", "o buffer novo começa vazio");
     }
 
@@ -5221,14 +5806,14 @@ mod tests {
         };
         open(&mut app);
         assert_eq!(app.buffers.len(), 2);
-        let first_open_index = app.active;
+        let first_open_index = app.active_buffer_index();
 
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
         open(&mut app); // abre o mesmo caminho de novo
 
         assert_eq!(app.buffers.len(), 2, "não deveria duplicar o buffer");
-        assert_eq!(app.active, first_open_index);
+        assert_eq!(app.active_buffer_index(), first_open_index);
     }
 
     /// Espera a varredura do seletor de arquivos ativo terminar — como
@@ -5366,12 +5951,12 @@ mod tests {
         type_str(&mut app, path_via_link.to_str().unwrap());
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.buffers.len(), 2);
-        let first_open_index = app.active;
+        let first_open_index = app.active_buffer_index();
         type_text(&mut app, " edicao local nao salva");
 
         // simula estar noutro buffer no momento de reabrir — sem
         // isto, o "active" já estaria certo mesmo sem reusar nada.
-        app.active = 0;
+        app.set_active_buffer_index(0);
 
         // abre o mesmo arquivo de novo, agora pelo caminho real (sem
         // o link) — deveria reusar o buffer existente, não abrir
@@ -5381,7 +5966,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
 
         assert_eq!(app.buffers.len(), 2, "não deveria duplicar o buffer");
-        assert_eq!(app.active, first_open_index);
+        assert_eq!(app.active_buffer_index(), first_open_index);
         assert!(
             app.buffers[first_open_index]
                 .document
@@ -5402,7 +5987,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(c)));
         }
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.active, 1);
+        assert_eq!(app.active_buffer_index(), 1);
 
         app.handle_key(ctrl_key(KeyCode::Char('b')));
         assert_eq!(app.prompt.as_ref().unwrap().kind, PromptKind::SwitchBuffer);
@@ -5411,7 +5996,11 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
 
-        assert_eq!(app.active, 0, "deveria ter voltado pro buffer [sem nome]");
+        assert_eq!(
+            app.active_buffer_index(),
+            0,
+            "deveria ter voltado pro buffer [sem nome]"
+        );
     }
 
     #[test]
@@ -5423,7 +6012,7 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
 
-        assert_eq!(app.active, 0);
+        assert_eq!(app.active_buffer_index(), 0);
         assert!(app.status_message.is_some());
     }
 
@@ -5486,7 +6075,7 @@ mod tests {
 
         app.handle_key(ctrl_key(KeyCode::Char('k')));
         assert_eq!(app.buffers.len(), 1);
-        assert_eq!(app.active, 0);
+        assert_eq!(app.active_buffer_index(), 0);
     }
 
     #[test]
@@ -5512,7 +6101,7 @@ mod tests {
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         app.handle_key(ctrl_key(KeyCode::Char('k')));
         assert_eq!(app.buffers.len(), 1);
-        assert_eq!(app.active, 0);
+        assert_eq!(app.active_buffer_index(), 0);
         assert_eq!(app.document().path(), None);
     }
 
@@ -5554,13 +6143,13 @@ mod tests {
         for _ in 0..3 {
             app.handle_key(key(KeyCode::Char(';')));
         }
-        assert_eq!(app.document().selection_range(), Some((0, 3)));
+        assert_eq!(app.document().selection_range(app.cursor()), Some((0, 3)));
 
         app.handle_key(key(KeyCode::Char('c'))); // copia (com seleção, age na hora)
         assert_eq!(app.clipboard, "ola");
         assert_eq!(app.pending_clipboard_write.take(), Some("ola".to_string()));
         assert_eq!(
-            app.document().selection_range(),
+            app.document().selection_range(app.cursor()),
             None,
             "copiar deveria descartar a seleção"
         );
@@ -5643,11 +6232,11 @@ mod tests {
         for _ in 0..3 {
             app.handle_key(key(KeyCode::Char(';')));
         }
-        assert_eq!(app.document().selection_range(), Some((0, 3)));
+        assert_eq!(app.document().selection_range(app.cursor()), Some((0, 3)));
 
         app.handle_key(key(KeyCode::Esc));
 
-        assert_eq!(app.document().selection_range(), None);
+        assert_eq!(app.document().selection_range(app.cursor()), None);
         assert_eq!(
             text(&app),
             "ola mundo",
@@ -5725,7 +6314,7 @@ mod tests {
         app.handle_paste("dd".to_string());
 
         assert_eq!(text(&app), "ddabc");
-        assert_eq!(app.document().cursor_position().column, 2);
+        assert_eq!(app.document().cursor_position(app.cursor()).column, 2);
     }
 
     #[test]
@@ -5837,7 +6426,7 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
 
-        assert_eq!(app.document().cursor_position().line, 1);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 1);
     }
 
     #[test]
@@ -5849,15 +6438,15 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('w')));
         app.handle_key(key(KeyCode::Char(';'))); // w ; : próxima palavra
-        assert_eq!(app.document().cursor_offset(), 3);
+        assert_eq!(app.cursor().position, 3);
 
         app.handle_key(key(KeyCode::Char('W')));
         app.handle_key(key(KeyCode::Char('k'))); // W k: próximo parágrafo
-        assert_eq!(app.document().cursor_position().line, 2);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 2);
 
         app.handle_key(key(KeyCode::Char('W')));
         app.handle_key(key(KeyCode::Char('l'))); // W l: parágrafo anterior
-        assert_eq!(app.document().cursor_position().line, 0);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 0);
     }
 
     #[test]
@@ -5867,11 +6456,14 @@ mod tests {
         type_text(&mut app, "abc");
         app.handle_key(key(KeyCode::Char('g')));
         app.handle_key(key(KeyCode::Char('g')));
-        let position_before = app.document().cursor_position();
+        let position_before = app.document().cursor_position(app.cursor());
 
         app.handle_key(key(KeyCode::Char('p')));
 
-        assert_eq!(app.document().cursor_position(), position_before);
+        assert_eq!(
+            app.document().cursor_position(app.cursor()),
+            position_before
+        );
         assert!(app.status_message.is_none());
     }
 
@@ -6680,7 +7272,10 @@ mod tests {
     fn move_cursor_to_hunk(app: &mut App, idx: usize) {
         let line = app.review.as_ref().expect("revisão aberta").hunks[idx].header_line;
         let offset = app.document().line_start_offset(line);
-        app.document_mut().set_cursor(offset);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.set_cursor(cursor, offset);
+        }
     }
 
     #[test]
@@ -6976,8 +7571,11 @@ mod tests {
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         let doc = Document::open(link.join("novo.txt")).expect("abrir (novo, sem disco)");
         app.buffers.push(Buffer::new(doc));
-        app.active = app.buffers.len() - 1;
-        app.document_mut().replace_all("conteudo so no buffer");
+        app.set_active_buffer_index(app.buffers.len() - 1);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "conteudo so no buffer");
+        }
 
         // A chave "antiga" — a mesma string com que o buffer foi
         // aberto, sem passar pela resolução do link simbólico.
@@ -7043,8 +7641,14 @@ mod tests {
         app.handle_key(ctrl_key(KeyCode::Char('o')));
         type_str(&mut app, path.to_str().unwrap());
         app.handle_key(key(KeyCode::Enter));
-        app.document_mut().goto_line(2);
-        app.document_mut().move_to_line_end();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.goto_line(cursor, 2);
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_line_end(cursor);
+        }
         type_text(&mut app, "X");
         app.handle_key(ctrl_key(KeyCode::Char('s')));
         app.flush_history();
@@ -7914,7 +8518,7 @@ mod tests {
         app.handle_key(key(KeyCode::Enter)); // Visual -> Insert
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(text(&app), "    ");
-        assert_eq!(app.document().cursor_offset(), 4);
+        assert_eq!(app.cursor().position, 4);
 
         app.handle_key(alt_key(KeyCode::Char(' '))); // Insert -> Visual
         app.handle_key(key(KeyCode::Char('u'))); // desfazer
@@ -7936,7 +8540,10 @@ mod tests {
 
         let before = app.document().full_text();
         let digit = before.find('1').expect("o '1' inicial");
-        app.document_mut().replace_region(digit, digit + 1, "42");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_region(cursor, digit, digit + 1, "42");
+        }
         // `App::sync_highlighters` normalmente roda dentro de `ui::draw`
         // (uma vez por frame) — chamado direto aqui porque este teste
         // não desenha tela nenhuma.
@@ -7970,18 +8577,22 @@ mod tests {
         app.buffers
             .push(Buffer::new(Document::open(&path).expect("abrir fundo.rs")));
         let bg = app.buffers.len() - 1;
-        assert_ne!(app.active, bg, "o buffer de fundo não pode ser o ativo");
+        assert_ne!(
+            app.active_buffer_index(),
+            bg,
+            "o buffer de fundo não pode ser o ativo"
+        );
 
         // Duas edições seguidas, sem nenhuma sincronização entre elas.
         {
             let doc = &mut app.buffers[bg].document;
             let one = doc.full_text().find('1').unwrap();
-            doc.replace_region(one, one + 1, "100");
+            doc.replace_region(&mut nas_editor::Cursor::at_start(), one, one + 1, "100");
         }
         {
             let doc = &mut app.buffers[bg].document;
             let two = doc.full_text().find('2').unwrap();
-            doc.replace_region(two, two + 1, "200");
+            doc.replace_region(&mut nas_editor::Cursor::at_start(), two, two + 1, "200");
         }
 
         app.sync_highlighters();
@@ -8010,8 +8621,9 @@ mod tests {
         // Mais edições que `MAX_INCREMENTAL_BATCH` sem nenhum sync no
         // meio — `sync_highlighter` deveria desistir da sequência
         // incremental e reanalisar o arquivo inteiro.
+        let mut cursor = nas_editor::Cursor::at_start();
         for _ in 0..=MAX_INCREMENTAL_BATCH {
-            buffer.document.insert_char('x');
+            buffer.document.insert_char(&mut cursor, 'x');
         }
 
         buffer.sync_highlighter();
@@ -8032,7 +8644,9 @@ mod tests {
         fs::write(&path, "fn main() { let x = 1; }\n").unwrap();
 
         let mut buffer = Buffer::new(Document::open(&path).expect("abrir fundo.rs"));
-        buffer.document.insert_char('_');
+        buffer
+            .document
+            .insert_char(&mut nas_editor::Cursor::at_start(), '_');
         // Força a rede de segurança da revisão: nunca deveria
         // acontecer no código normal (`highlighter_revision` só anda
         // junto com o que `sync_highlighter` já drenou), mas se algo
@@ -8069,8 +8683,10 @@ mod tests {
         );
         app.attach_theme(nas_config::Theme::default());
 
-        app.document_mut()
-            .replace_all("[comment]\nfg = \"#112233\"\n");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "[comment]\nfg = \"#112233\"\n");
+        }
         app.handle_key(ctrl_key(KeyCode::Char('s')));
 
         assert_eq!(app.theme().style("comment").fg, Some((0x11, 0x22, 0x33)));
@@ -8092,7 +8708,10 @@ mod tests {
             None,
         );
 
-        app.document_mut().replace_all("tab_width = 8\n");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "tab_width = 8\n");
+        }
         app.handle_key(ctrl_key(KeyCode::Char('s')));
 
         assert_eq!(app.config().tab_width, 8);
@@ -8126,7 +8745,10 @@ mod tests {
             None,
         );
 
-        app.document_mut().replace_all("tab_width = 8\n");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "tab_width = 8\n");
+        }
         app.handle_key(ctrl_key(KeyCode::Char('s')));
 
         std::env::set_current_dir(previous_cwd).expect("restaurar cwd");
@@ -8168,19 +8790,27 @@ mod tests {
             std::env::remove_var("NAS_KEYBOARD_LAYOUT");
         }
 
-        app.document_mut()
-            .replace_all("keyboard_layout = \"qwerty-abnt\"\n");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "keyboard_layout = \"qwerty-abnt\"\n");
+        }
         app.handle_key(ctrl_key(KeyCode::Char('s')));
         assert_eq!(app.config().keyboard_layout, nas_keys::Layout::QwertyAbnt);
 
         // No ABNT2 a posição do ';' do qwerty produz 'ç' — só vale
         // depois de `set_layout` ter trocado a tradução da `Machine`
         // junto com a configuração.
-        app.document_mut().replace_all("ab");
-        app.document_mut().move_to_buffer_start();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "ab");
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_start(cursor);
+        }
         app.handle_key(key(KeyCode::Char('ç')));
         assert_eq!(
-            app.document().cursor_offset(),
+            app.cursor().position,
             1,
             "'ç' deveria ter movido o cursor, traduzido como ';' sob ABNT"
         );
@@ -8190,8 +8820,10 @@ mod tests {
         unsafe {
             std::env::set_var("NAS_KEYBOARD_LAYOUT", "qwerty");
         }
-        app.document_mut()
-            .replace_all("keyboard_layout = \"qwerty-abnt\"\n");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "keyboard_layout = \"qwerty-abnt\"\n");
+        }
         app.handle_key(ctrl_key(KeyCode::Char('s')));
 
         match previous {
@@ -8199,11 +8831,17 @@ mod tests {
             None => unsafe { std::env::remove_var("NAS_KEYBOARD_LAYOUT") },
         }
 
-        app.document_mut().replace_all("ab");
-        app.document_mut().move_to_buffer_start();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "ab");
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_start(cursor);
+        }
         app.handle_key(key(KeyCode::Char('ç')));
         assert_eq!(
-            app.document().cursor_offset(),
+            app.cursor().position,
             0,
             "a variável de ambiente deveria ter vencido o config.toml"
         );
@@ -8225,7 +8863,10 @@ mod tests {
         };
         app.attach_config(previous, Some(dir.path().to_path_buf()), None);
 
-        app.document_mut().replace_all("tab_width = 999\n");
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "tab_width = 999\n");
+        }
         app.handle_key(ctrl_key(KeyCode::Char('s')));
 
         assert_eq!(
@@ -8305,13 +8946,13 @@ mod tests {
             Some("Quebra de linha ligada neste buffer.")
         );
 
-        app.active = 1;
+        app.set_active_buffer_index(1);
         assert!(
             !app.effective_wrap(),
             "o outro buffer não devia ter sido afetado por M-w no primeiro"
         );
 
-        app.active = 0;
+        app.set_active_buffer_index(0);
         app.handle_key(alt_key(KeyCode::Char('w')));
         assert!(!app.effective_wrap());
         assert_eq!(
@@ -8324,28 +8965,30 @@ mod tests {
     fn move_down_e_up_andam_por_linha_visual_com_a_quebra_ligada() {
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         app.config.wrap = nas_config::WrapOption::On;
-        app.document_mut().replace_all("0123456789 abcdefghij");
-        app.document_mut().move_to_buffer_start();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "0123456789 abcdefghij");
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_start(cursor);
+        }
         app.ensure_cursor_visible(10, 5); // largura 10: quebra em dois segmentos.
 
         app.handle_key(key(KeyCode::Char('k'))); // move-down
         assert_eq!(
-            app.document().cursor_position().line,
+            app.document().cursor_position(app.cursor()).line,
             0,
             "a quebra não cria uma linha lógica nova"
         );
         assert_eq!(
-            app.document().cursor_offset(),
+            app.cursor().position,
             11,
             "deveria ir pro início do segundo segmento, mesma coluna de tela"
         );
 
         app.handle_key(key(KeyCode::Char('l'))); // move-up
-        assert_eq!(
-            app.document().cursor_offset(),
-            0,
-            "volta pro primeiro segmento"
-        );
+        assert_eq!(app.cursor().position, 0, "volta pro primeiro segmento");
     }
 
     #[test]
@@ -8356,11 +8999,17 @@ mod tests {
         // `Document::move_down`/`move_up`.
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         assert!(!app.effective_wrap());
-        app.document_mut().replace_all("primeira\nsegunda");
-        app.document_mut().move_to_buffer_start();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "primeira\nsegunda");
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_start(cursor);
+        }
 
         app.handle_key(key(KeyCode::Char('k'))); // move-down
-        assert_eq!(app.document().cursor_position().line, 1);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 1);
     }
 
     #[test]
@@ -8370,15 +9019,21 @@ mod tests {
         for i in 0..30 {
             content.push_str(&format!("linha {i}\n"));
         }
-        app.document_mut().replace_all(&content);
-        app.document_mut().move_to_buffer_start();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, &content);
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_start(cursor);
+        }
         app.ensure_cursor_visible(20, 10); // tela de 10 linhas, sem quebra.
 
         app.handle_key(key(KeyCode::PageDown));
-        assert_eq!(app.document().cursor_position().line, 10);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 10);
 
         app.handle_key(key(KeyCode::PageUp));
-        assert_eq!(app.document().cursor_position().line, 0);
+        assert_eq!(app.document().cursor_position(app.cursor()).line, 0);
     }
 
     #[test]
@@ -8387,8 +9042,14 @@ mod tests {
         app.config.wrap = nas_config::WrapOption::On;
         let paragraph = "palavra ".repeat(30);
         let trimmed = paragraph.trim_end().to_string();
-        app.document_mut().replace_all(&trimmed);
-        app.document_mut().set_cursor(trimmed.chars().count() / 2);
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, &trimmed);
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.set_cursor(cursor, trimmed.chars().count() / 2);
+        }
 
         app.ensure_cursor_visible(40, 5);
         // "Redimensiona" pro conteúdo caber numa tela mais estreita —
@@ -8397,8 +9058,8 @@ mod tests {
         app.ensure_cursor_visible(8, 5);
 
         let rows = app.visible_visual_rows(8, 5);
-        let position = app.document().cursor_position();
-        let cursor_global = app.document().cursor_offset();
+        let position = app.document().cursor_position(app.cursor());
+        let cursor_global = app.cursor().position;
         let line_start = app.document().line_start_offset(position.line);
         let local_char = cursor_global - line_start;
 
@@ -8420,25 +9081,31 @@ mod tests {
         // segmento de uma única linha lógica quebrada.
         let mut app = App::with_layout(Document::empty(), Layout::Qwerty);
         app.config.wrap = nas_config::WrapOption::On;
-        app.document_mut().replace_all("0123456789 abcdefghij");
-        app.document_mut().move_to_buffer_start();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.replace_all(cursor, "0123456789 abcdefghij");
+        }
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_start(cursor);
+        }
         app.ensure_cursor_visible(10, 1);
         assert_eq!(
-            app.buffers[app.active].scroll,
+            app.windows.get(app.active_window).unwrap().scroll,
             crate::wrap::ScrollAnchor { line: 0, sub: 0 }
         );
 
         app.handle_key(key(KeyCode::Char('k'))); // move-down
         app.ensure_cursor_visible(10, 1);
         assert_eq!(
-            app.buffers[app.active].scroll,
+            app.windows.get(app.active_window).unwrap().scroll,
             crate::wrap::ScrollAnchor { line: 0, sub: 1 }
         );
 
         app.handle_key(key(KeyCode::Char('l'))); // move-up
         app.ensure_cursor_visible(10, 1);
         assert_eq!(
-            app.buffers[app.active].scroll,
+            app.windows.get(app.active_window).unwrap().scroll,
             crate::wrap::ScrollAnchor { line: 0, sub: 0 }
         );
     }
@@ -8467,7 +9134,10 @@ mod tests {
         );
         assert!(app.effective_wrap(), "livro.md deveria quebrar (wrap=auto)");
 
-        app.document_mut().move_to_buffer_end();
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.move_to_buffer_end(cursor);
+        }
         app.ensure_cursor_visible(80, 40);
 
         let start = std::time::Instant::now();
@@ -8478,7 +9148,10 @@ mod tests {
             let _ = app.visible_visual_rows(80, 40);
         }
         // "digitar": uma inserção de verdade, no fim do arquivo.
-        app.document_mut().insert_char('!');
+        {
+            let (doc, cursor) = app.document_and_cursor_mut();
+            doc.insert_char(cursor, '!');
+        }
         app.ensure_cursor_visible(80, 40);
         let _ = app.visible_visual_rows(80, 40);
         let elapsed = start.elapsed();

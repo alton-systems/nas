@@ -9,6 +9,7 @@ mod hooks_install;
 mod logging;
 mod palette;
 mod ui;
+mod window;
 mod wrap;
 
 use std::io::{self, Write as _};
